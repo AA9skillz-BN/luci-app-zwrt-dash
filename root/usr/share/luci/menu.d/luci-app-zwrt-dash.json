@@ -1,0 +1,13 @@
+{
+	"admin/status/dashboard": {
+		"title": "ZWRT 仪表盘",
+		"order": 0,
+		"action": {
+			"type": "view",
+			"path": "zwrt-dash/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-zwrt-dash" ]
+		}
+	}
+}
