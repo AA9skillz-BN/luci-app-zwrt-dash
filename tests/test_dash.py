@@ -158,8 +158,9 @@ export function cursor() {
             harness = root / "run.uc"
             harness.write_text(
                 f"""'use strict';
-let mod = include('{ROOT / "root/usr/share/rpcd/ucode/zwrt-dash.uc"}');
-if (!mod['luci.zwrt_dash'] || !mod['luci.ap3000m_dash'])
+let fn = loadfile('{ROOT / "root/usr/share/rpcd/ucode/zwrt-dash.uc"}', {{ raw_mode: true }});
+let mod = fn();
+if (!mod || !mod['luci.zwrt_dash'] || !mod['luci.ap3000m_dash'])
 	die('missing ubus object');
 let out = mod['luci.zwrt_dash'].summary.call();
 print(sprintf('%J\\n', out));
