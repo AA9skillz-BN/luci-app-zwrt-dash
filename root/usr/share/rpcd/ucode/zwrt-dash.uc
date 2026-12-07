@@ -1,9 +1,24 @@
 'use strict';
 
-import { readfile, popen, access, lsdir } from 'fs';
+import { readfile, writefile, popen, access, lsdir } from 'fs';
 import { cursor } from 'uci';
 
 const SYSROOT = getenv('ZWRT_DASH_SYSROOT') || '';
+
+const ALLOWED_ICONS = {
+	auto: true,
+	phone: true,
+	laptop: true,
+	desktop: true,
+	tablet: true,
+	tv: true,
+	printer: true,
+	iot: true,
+	nas: true,
+	router: true,
+	game: true,
+	camera: true
+};
 
 function sp(p) {
 	return SYSROOT ? (SYSROOT + p) : p;
@@ -11,6 +26,10 @@ function sp(p) {
 
 function trimStr(s) {
 	return s ? trim(s) : '';
+}
+
+function isSafeIface(name) {
+	return name && !!match(name, /^[a-zA-Z0-9._-]+$/);
 }
 
 function readNum(path) {
@@ -41,12 +60,18 @@ function readMemInfo() {
 			info[m[1]] = int(m[2]);
 	}
 	let total = info.MemTotal || 0;
-	let avail = info.MemAvailable != null ? info.MemAvailable : ((info.MemFree || 0) + (info.Buffers || 0) + (info.Cached || 0));
+	let free_kb = info.MemFree || 0;
+	let buffers_kb = info.Buffers || 0;
+	let cached_kb = (info.Cached || 0) + (info.SReclaimable || 0);
+	let avail = info.MemAvailable != null ? info.MemAvailable : (free_kb + buffers_kb + cached_kb);
 	let used = total > avail ? total - avail : 0;
 	return {
 		total_kb: total,
 		avail_kb: avail,
 		used_kb: used,
+		free_kb,
+		buffers_kb,
+		cached_kb,
 		used_pct: total > 0 ? int((used * 100) / total) : 0
 	};
 }
@@ -55,13 +80,25 @@ function readCpuStat() {
 	let raw = readfile(sp('/proc/stat')) || '';
 	let first = split(raw, '\n')[0] || '';
 	let parts = split(replace(trim(first), /\s+/g, ' '), ' ');
+	let cores = 0;
+	for (let line in split(raw, '\n')) {
+		if (match(line, /^cpu\d+\s/))
+			cores++;
+	}
+	if (!cores) {
+		let ci = readfile(sp('/proc/cpuinfo')) || '';
+		for (let line in split(ci, '\n')) {
+			if (match(line, /^processor\s*:/))
+				cores++;
+		}
+	}
 	if (parts[0] != 'cpu' || length(parts) < 5)
-		return { total: 0, idle: 0 };
+		return { total: 0, idle: 0, cores: cores || 1 };
 	let total = 0;
 	for (let i = 1; i < length(parts); i++)
 		total += int(parts[i]);
 	let idle = int(parts[4]) + (length(parts) > 5 ? int(parts[5]) : 0);
-	return { total, idle };
+	return { total, idle, cores: cores || 1 };
 }
 
 function readDiskOverlay() {
@@ -104,6 +141,7 @@ function readThermalAndFan() {
 	}
 
 	let hwmons = lsdir(sp('/sys/class/hwmon')) || [];
+	let fan_rpm = null;
 	for (let hw in hwmons) {
 		if (!match(hw, /^hwmon\d+$/))
 			continue;
@@ -127,6 +165,11 @@ function readThermalAndFan() {
 				cpu_c = deg;
 			}
 		}
+		if (fan_rpm == null) {
+			let r = readNum(`${base}/fan1_input`);
+			if (r != null && r >= 0)
+				fan_rpm = r;
+		}
 	}
 
 	let has_zwrt_fan = access(sp('/usr/bin/zwrt-fanctl'), 'x') != null;
@@ -144,6 +187,8 @@ function readThermalAndFan() {
 			if (jst && jst.fan) {
 				if (jst.fan.duty != null)
 					pwm = int(jst.fan.duty);
+				if (jst.fan.rpm != null && int(jst.fan.rpm) >= 0)
+					fan_rpm = int(jst.fan.rpm);
 				fan_mode = jst.fan.mode_effective || (jst.config && jst.config.mode) || 'auto';
 				fan_mode_cn = (fan_mode == 'auto') ? '智能' : (fan_mode == 'manual' ? '手动' : (fan_mode == 'crit_guard' ? '高温守护' : (fan_mode == 'selftest' ? '自检' : '兜底')));
 				fan_daemon = !!jst.daemon_running;
@@ -187,6 +232,7 @@ function readThermalAndFan() {
 		has_fan,
 		fan_pwm: pwm,
 		fan_pct: pwm != null ? int((pwm * 100 + 127) / 255) : null,
+		fan_rpm,
 		fan_mode,
 		fan_mode_cn,
 		fan_daemon
@@ -203,12 +249,33 @@ function detectDefaultRouteIface() {
 	return '';
 }
 
-function readWanSummary(preferredDev) {
-	let iface = preferredDev || '';
+function readLanIp(u) {
+	if (!SYSROOT) {
+		let raw = runCmd('ubus call network.interface.lan status 2>/dev/null');
+		if (raw) {
+			try {
+				let st = json(raw);
+				if (st && st['ipv4-address'] && length(st['ipv4-address']) > 0)
+					return st['ipv4-address'][0].address || '';
+			} catch (e) {}
+		}
+	}
+	try {
+		let ip = u.get('network', 'lan', 'ipaddr');
+		if (ip)
+			return ip;
+	} catch (e) {}
+	return '';
+}
+
+function readWanSummary(boardName, fmDev) {
+	let iface = '';
 	let up = false;
 	let proto = '';
 	let ipv4 = '';
 	let gateway = '';
+	let dns = [];
+
 	if (!SYSROOT) {
 		let raw = runCmd('ubus call network.interface.wan status 2>/dev/null');
 		if (raw) {
@@ -217,8 +284,7 @@ function readWanSummary(preferredDev) {
 				if (st) {
 					up = !!st.up;
 					proto = st.proto || '';
-					if (!iface)
-						iface = st.l3_device || st.device || '';
+					iface = st.l3_device || st.device || '';
 					if (st['ipv4-address'] && length(st['ipv4-address']) > 0)
 						ipv4 = st['ipv4-address'][0].address || '';
 					if (st.route) {
@@ -229,26 +295,45 @@ function readWanSummary(preferredDev) {
 							}
 						}
 					}
+					if (st['dns-server'] && length(st['dns-server']) > 0)
+						dns = slice(st['dns-server'], 0, 2);
 				}
 			} catch (e) {}
 		}
 	}
-	if (!iface)
-		iface = detectDefaultRouteIface() || 'eth0';
+	if (!iface) {
+		let defIf = detectDefaultRouteIface();
+		if (defIf && defIf != fmDev)
+			iface = defIf;
+		else if (boardName == 'airpi,ap3000m')
+			iface = 'eth1';
+		else if (access(sp('/sys/class/net/wan')) != null)
+			iface = 'wan';
+		else
+			iface = defIf || 'eth0';
+	}
+	if (!up && isSafeIface(iface)) {
+		let c = readNum(`/sys/class/net/${iface}/carrier`);
+		let oper = trimStr(readfile(sp(`/sys/class/net/${iface}/operstate`)));
+		if (c == 1 || oper == 'up')
+			up = true;
+	}
 	return {
 		iface,
 		up,
 		proto,
 		ipv4,
 		gateway,
-		rx_bytes: readNum(`/sys/class/net/${iface}/statistics/rx_bytes`) || 0,
-		tx_bytes: readNum(`/sys/class/net/${iface}/statistics/tx_bytes`) || 0,
-		rx_errors: readNum(`/sys/class/net/${iface}/statistics/rx_errors`) || 0,
-		tx_errors: readNum(`/sys/class/net/${iface}/statistics/tx_errors`) || 0
+		dns,
+		rx_bytes: isSafeIface(iface) ? (readNum(`/sys/class/net/${iface}/statistics/rx_bytes`) || 0) : 0,
+		tx_bytes: isSafeIface(iface) ? (readNum(`/sys/class/net/${iface}/statistics/tx_bytes`) || 0) : 0,
+		rx_errors: isSafeIface(iface) ? (readNum(`/sys/class/net/${iface}/statistics/rx_errors`) || 0) : 0,
+		tx_errors: isSafeIface(iface) ? (readNum(`/sys/class/net/${iface}/statistics/tx_errors`) || 0) : 0
 	};
 }
 
 function readFm350(dev) {
+	let safeDev = isSafeIface(dev) ? dev : 'eth2';
 	let res = {
 		available: false,
 		active: false,
@@ -268,25 +353,27 @@ function readFm350(dev) {
 		firmware: '',
 		usb_speed: trimStr(readfile(sp('/sys/bus/usb/devices/2-1/speed'))),
 		usb_lpm: trimStr(readfile(sp('/sys/bus/usb/devices/usb2/2-0:1.0/usb2-port1/usb3_lpm_permit'))),
-		rx_bytes: readNum(`/sys/class/net/${dev}/statistics/rx_bytes`) || 0,
-		tx_bytes: readNum(`/sys/class/net/${dev}/statistics/tx_bytes`) || 0,
-		rx_errors: readNum(`/sys/class/net/${dev}/statistics/rx_errors`) || 0,
-		tx_errors: readNum(`/sys/class/net/${dev}/statistics/tx_errors`) || 0,
-		iface: dev
+		rx_bytes: readNum(`/sys/class/net/${safeDev}/statistics/rx_bytes`) || 0,
+		tx_bytes: readNum(`/sys/class/net/${safeDev}/statistics/tx_bytes`) || 0,
+		rx_errors: readNum(`/sys/class/net/${safeDev}/statistics/rx_errors`) || 0,
+		tx_errors: readNum(`/sys/class/net/${safeDev}/statistics/tx_errors`) || 0,
+		iface: safeDev
 	};
 
 	if (access(sp('/usr/sbin/fm350d'), 'x') == null && access(sp('/usr/bin/fm350d'), 'x') == null)
 		return res;
 
-	if (SYSROOT)
-		return res;
-
-	let raw = runCmd('timeout 3 fm350d status 2>/dev/null');
+	let raw = '';
+	if (SYSROOT) {
+		raw = readfile(sp('/tmp/zwrt-dash-mock/fm350.json')) || '';
+	} else {
+		raw = runCmd('timeout 3 fm350d status 2>/dev/null');
+	}
 	if (raw) {
 		try {
 			let parsed = json(raw);
-			let st = parsed && parsed.status;
-			if (st) {
+			let st = parsed && (parsed.status || parsed);
+			if (st && (st.signal || st.pdp)) {
 				res.available = true;
 				let sig = st.signal || {};
 				let pdp = st.pdp || {};
@@ -313,70 +400,34 @@ function readFm350(dev) {
 	return res;
 }
 
-function readClients() {
-	let raw = readfile(sp('/tmp/dhcp.leases')) || '';
-	let list = [];
-	for (let line in split(raw, '\n')) {
-		let t = trim(line);
-		if (!t)
-			continue;
-		let p = split(replace(t, /\s+/g, ' '), ' ');
-		if (length(p) >= 4) {
-			push(list, {
-				mac: p[1],
-				ip: p[2],
-				name: (p[3] && p[3] != '*') ? p[3] : p[2]
-			});
-		}
-	}
-	return list;
-}
-
-function readWifiSummary(u) {
-	let radios = [];
-	try {
-		u.foreach('wireless', 'wifi-iface', (s) => {
-			if (s.disabled == '1')
-				return;
-			let dev = s.device || '';
-			let band = u.get('wireless', dev, 'band') || '';
-			push(radios, {
-				ssid: s.ssid || '',
-				band: band == '5g' ? '5 GHz' : (band == '2g' ? '2.4 GHz' : (band == '6g' ? '6 GHz' : band)),
-				encryption: s.encryption || 'none'
-			});
-		});
-	} catch (e) {}
-	let stations = 0;
-	if (!SYSROOT) {
-		let sta_out = runCmd('for d in /sys/class/net/phy*-ap*; do [ -d "$d" ] && iw dev "${d##*/}" station dump 2>/dev/null; done | grep -c "^Station "');
-		stations = int(trimStr(sta_out) || 0);
-	}
-	return {
-		radios,
-		stations
-	};
-}
-
-function readPortState(dev, label) {
-	if (access(sp(`/sys/class/net/${dev}`)) == null)
+function readPortState(dev, label, role) {
+	if (!isSafeIface(dev) || access(sp(`/sys/class/net/${dev}`)) == null)
 		return null;
 	let carrier = readNum(`/sys/class/net/${dev}/carrier`);
 	let speed = readNum(`/sys/class/net/${dev}/speed`);
 	let oper = trimStr(readfile(sp(`/sys/class/net/${dev}/operstate`)));
+	let duplex = trimStr(readfile(sp(`/sys/class/net/${dev}/duplex`)));
 	return {
 		dev,
 		label,
+		role: role || 'lan',
 		up: carrier == 1 || oper == 'up',
-		speed: (speed != null && speed > 0) ? speed : 0
+		speed: (speed != null && speed > 0) ? speed : 0,
+		duplex: duplex || '',
+		rx_bytes: readNum(`/sys/class/net/${dev}/statistics/rx_bytes`) || 0,
+		tx_bytes: readNum(`/sys/class/net/${dev}/statistics/tx_bytes`) || 0,
+		rx_errors: readNum(`/sys/class/net/${dev}/statistics/rx_errors`) || 0,
+		tx_errors: readNum(`/sys/class/net/${dev}/statistics/tx_errors`) || 0,
+		rx_dropped: readNum(`/sys/class/net/${dev}/statistics/rx_dropped`) || 0,
+		tx_dropped: readNum(`/sys/class/net/${dev}/statistics/tx_dropped`) || 0
 	};
 }
 
-function readPhysicalPorts(boardName, modemDev) {
+function readPhysicalPorts(boardName, modemDev, wanIface) {
 	let list = [];
 	if (boardName == 'airpi,ap3000m') {
-		for (let spec in [ ['eth0', '2.5G LAN'], ['eth1', '1G WAN'] ]) {
-			let p = readPortState(spec[0], spec[1]);
+		for (let spec in [ ['eth0', '2.5G LAN', 'lan'], ['eth1', '1G WAN', 'wan'] ]) {
+			let p = readPortState(spec[0], spec[1], spec[2]);
 			if (p)
 				push(list, p);
 		}
@@ -385,13 +436,13 @@ function readPhysicalPorts(boardName, modemDev) {
 
 	let seen = {};
 	let dsaSpecs = [
-		['wan', 'WAN'], ['lan1', 'LAN1'], ['lan2', 'LAN2'], ['lan3', 'LAN3'],
-		['lan4', 'LAN4'], ['lan5', 'LAN5'], ['lan6', 'LAN6']
+		['wan', 'WAN', 'wan'], ['lan1', 'LAN1', 'lan'], ['lan2', 'LAN2', 'lan'], ['lan3', 'LAN3', 'lan'],
+		['lan4', 'LAN4', 'lan'], ['lan5', 'LAN5', 'lan'], ['lan6', 'LAN6', 'lan']
 	];
 	for (let spec in dsaSpecs) {
 		if (spec[0] == modemDev)
 			continue;
-		let p = readPortState(spec[0], spec[1]);
+		let p = readPortState(spec[0], spec[1], spec[2]);
 		if (p) {
 			push(list, p);
 			seen[spec[0]] = true;
@@ -405,8 +456,8 @@ function readPhysicalPorts(boardName, modemDev) {
 				continue;
 			if (!match(dev, /^(eth|enp|eno|ens|sfp|lan|wan)[0-9a-z]*$/))
 				continue;
-			let label = uc(dev);
-			let p = readPortState(dev, label);
+			let role = (dev == wanIface || dev == 'wan') ? 'wan' : 'lan';
+			let p = readPortState(dev, uc(dev), role);
 			if (p) {
 				push(list, p);
 				seen[dev] = true;
@@ -416,6 +467,767 @@ function readPhysicalPorts(boardName, modemDev) {
 		}
 	}
 	return list;
+}
+
+function parseRateLine(val) {
+	let rate = null;
+	let width = 20;
+	let mcs = '';
+	let gen = 'Legacy';
+	let rm = match(val, /([0-9]+(?:\.[0-9]+)?)\s*MBit\/s/i);
+	if (rm)
+		rate = +rm[1];
+	let wm = match(val, /(\d+)\s*MHz/i);
+	if (wm)
+		width = int(wm[1]);
+	if (index(val, 'EHT-MCS') >= 0) {
+		gen = 'Wi-Fi 7';
+		let mm = match(val, /(EHT-MCS\s+\d+)/);
+		mcs = mm ? mm[1] : 'EHT';
+	} else if (index(val, 'HE-MCS') >= 0) {
+		gen = 'Wi-Fi 6';
+		let mm = match(val, /(HE-MCS\s+\d+)/);
+		mcs = mm ? mm[1] : 'HE';
+	} else if (index(val, 'VHT-MCS') >= 0) {
+		gen = 'Wi-Fi 5';
+		let mm = match(val, /(VHT-MCS\s+\d+)/);
+		mcs = mm ? mm[1] : 'VHT';
+	} else if (match(val, /\bMCS\s+\d+/)) {
+		gen = 'Wi-Fi 4';
+		let mm = match(val, /(MCS\s+\d+)/);
+		mcs = mm ? mm[1] : 'HT';
+	}
+	return { rate, width, mcs, gen };
+}
+
+function genRank(g) {
+	if (g == 'Wi-Fi 7') return 7;
+	if (g == 'Wi-Fi 6') return 6;
+	if (g == 'Wi-Fi 5') return 5;
+	if (g == 'Wi-Fi 4') return 4;
+	return 1;
+}
+
+function parseStationDump(raw) {
+	let stations = [];
+	let cur = null;
+	for (let line in split(raw || '', '\n')) {
+		let hm = match(line, /^Station\s+([0-9a-fA-F:]{17})\s+\(on\s+([^\)]+)\)/);
+		if (hm) {
+			if (cur)
+				push(stations, cur);
+			cur = {
+				mac: lc(hm[1]),
+				ifname: trimStr(hm[2]),
+				signal_dbm: null,
+				signal_avg_dbm: null,
+				rx_rate_mbps: null,
+				tx_rate_mbps: null,
+				rx_width_mhz: 20,
+				tx_width_mhz: 20,
+				rx_mcs: '',
+				tx_mcs: '',
+				generation: 'Legacy',
+				rx_bytes: 0,
+				tx_bytes: 0,
+				tx_packets: 0,
+				tx_retries: 0,
+				tx_failed: 0,
+				connected_sec: 0,
+				inactive_ms: 0,
+				wmm: false
+			};
+			continue;
+		}
+		if (!cur)
+			continue;
+		let kv = match(line, /^\s+([^:]+):\s*(.*)$/);
+		if (!kv)
+			continue;
+		let k = lc(trimStr(kv[1]));
+		let v = trimStr(kv[2]);
+		if (k == 'signal') {
+			let sm = match(v, /^(-?\d+)/);
+			if (sm)
+				cur.signal_dbm = int(sm[1]);
+		} else if (k == 'signal avg') {
+			let sm = match(v, /^(-?\d+)/);
+			if (sm)
+				cur.signal_avg_dbm = int(sm[1]);
+		} else if (k == 'tx bitrate') {
+			let pr = parseRateLine(v);
+			cur.tx_rate_mbps = pr.rate;
+			cur.tx_width_mhz = pr.width;
+			cur.tx_mcs = pr.mcs;
+			if (genRank(pr.gen) > genRank(cur.generation))
+				cur.generation = pr.gen;
+		} else if (k == 'rx bitrate') {
+			let pr = parseRateLine(v);
+			cur.rx_rate_mbps = pr.rate;
+			cur.rx_width_mhz = pr.width;
+			cur.rx_mcs = pr.mcs;
+			if (genRank(pr.gen) > genRank(cur.generation))
+				cur.generation = pr.gen;
+		} else if (k == 'rx bytes') {
+			cur.rx_bytes = int(v) || 0;
+		} else if (k == 'tx bytes') {
+			cur.tx_bytes = int(v) || 0;
+		} else if (k == 'tx packets') {
+			cur.tx_packets = int(v) || 0;
+		} else if (k == 'tx retries') {
+			cur.tx_retries = int(v) || 0;
+		} else if (k == 'tx failed') {
+			cur.tx_failed = int(v) || 0;
+		} else if (k == 'connected time') {
+			let cm = match(v, /(\d+)/);
+			if (cm)
+				cur.connected_sec = int(cm[1]);
+		} else if (k == 'inactive time') {
+			let im = match(v, /(\d+)/);
+			if (im)
+				cur.inactive_ms = int(im[1]);
+		} else if (k == 'wmm/wme') {
+			cur.wmm = (lc(v) == 'yes');
+		}
+	}
+	if (cur)
+		push(stations, cur);
+	return stations;
+}
+
+function parseIwInfoBlock(raw) {
+	let map = {};
+	let cur = null;
+	for (let line in split(raw || '', '\n')) {
+		let im = match(line, /^Interface\s+([a-zA-Z0-9._-]+)/);
+		if (im) {
+			cur = { ifname: im[1], channel: null, freq_mhz: null, width_mhz: null, txpower_dbm: null, noise_dbm: null, ssid: '' };
+			map[cur.ifname] = cur;
+			continue;
+		}
+		if (!cur)
+			continue;
+		let cm = match(line, /channel\s+(\d+)\s+\((\d+)\s*MHz\)(?:,\s*width:\s*(\d+)\s*MHz)?/i);
+		if (cm) {
+			cur.channel = int(cm[1]);
+			cur.freq_mhz = int(cm[2]);
+			if (cm[3])
+				cur.width_mhz = int(cm[3]);
+			continue;
+		}
+		let tm = match(line, /txpower\s+([0-9]+(?:\.[0-9]+)?)\s*dBm/i);
+		if (tm) {
+			cur.txpower_dbm = int(+tm[1] + 0.5);
+			continue;
+		}
+		let nm = match(line, /noise:\s*(-?\d+)\s*dBm/i);
+		if (nm) {
+			cur.noise_dbm = int(nm[1]);
+			continue;
+		}
+		let sm = match(line, /^\s+ssid\s+(.+)$/);
+		if (sm)
+			cur.ssid = trimStr(sm[1]);
+	}
+	return map;
+}
+
+function bandLabel(bandKey, freqMhz) {
+	let bk = lc(bandKey || '');
+	if (bk == '6g' || (freqMhz && freqMhz >= 5925)) return '6 GHz';
+	if (bk == '5g' || (freqMhz && freqMhz >= 4900)) return '5 GHz';
+	if (bk == '2g' || (freqMhz && freqMhz >= 2400 && freqMhz <= 2500)) return '2.4 GHz';
+	return bandKey || 'Wi-Fi';
+}
+
+function htmodeToGen(htmode, bandKey) {
+	let h = uc(htmode || '');
+	if (index(h, 'EHT') == 0) return 'Wi-Fi 7';
+	if (index(h, 'HE') == 0) return 'Wi-Fi 6';
+	if (index(h, 'VHT') == 0) return 'Wi-Fi 5';
+	if (index(h, 'HT') == 0) return 'Wi-Fi 4';
+	return bandKey == '6g' ? 'Wi-Fi 6E' : 'Wi-Fi';
+}
+
+function htmodeToWidth(htmode) {
+	let m = match(uc(htmode || ''), /(\d+)/);
+	return m ? int(m[1]) : 20;
+}
+
+function channelToFreq(ch, bandKey) {
+	if (!ch || ch <= 0)
+		return null;
+	if (bandKey == '2g')
+		return ch == 14 ? 2484 : (2407 + ch * 5);
+	if (bandKey == '6g')
+		return 5950 + ch * 5;
+	if (ch >= 32)
+		return 5000 + ch * 5;
+	return null;
+}
+
+function readWifiAndStations(u) {
+	let radioMap = {};
+	let radioOrder = [];
+	let ifaceToMeta = {};
+
+	try {
+		u.foreach('wireless', 'wifi-device', (s) => {
+			let dev = s['.name'];
+			if (!dev)
+				return;
+			let bk = lc(s.band || '');
+			if (!bk) {
+				let ch = int(s.channel || 0);
+				bk = ch > 14 ? '5g' : '2g';
+			}
+			radioMap[dev] = {
+				device: dev,
+				band_key: bk,
+				band: bandLabel(bk, null),
+				up: s.disabled != '1',
+				disabled: s.disabled == '1',
+				channel: int(s.channel || 0) || null,
+				freq_mhz: channelToFreq(int(s.channel || 0), bk),
+				width_mhz: htmodeToWidth(s.htmode),
+				htmode: s.htmode || '',
+				generation: htmodeToGen(s.htmode, bk),
+				txpower_dbm: s.txpower ? int(s.txpower) : null,
+				noise_dbm: null,
+				rx_bytes: 0,
+				tx_bytes: 0,
+				ifaces: []
+			};
+			push(radioOrder, dev);
+		});
+	} catch (e) {}
+
+	let wsRaw = '';
+	if (SYSROOT) {
+		wsRaw = readfile(sp('/tmp/zwrt-dash-mock/wireless_status.json')) || '';
+	} else {
+		wsRaw = runCmd('ubus call network.wireless status 2>/dev/null');
+	}
+
+	let wsParsed = null;
+	if (wsRaw) {
+		try { wsParsed = json(wsRaw); } catch (e) {}
+	}
+
+	if (wsParsed) {
+		for (let dev in keys(wsParsed)) {
+			let rd = wsParsed[dev];
+			if (!rd)
+				continue;
+			let cfg = rd.config || {};
+			let bk = lc(cfg.band || (radioMap[dev] && radioMap[dev].band_key) || '');
+			if (!radioMap[dev]) {
+				radioMap[dev] = {
+					device: dev,
+					band_key: bk || '2g',
+					band: bandLabel(bk || '2g', null),
+					up: !!rd.up,
+					disabled: !!rd.disabled,
+					channel: int(cfg.channel || 0) || null,
+					freq_mhz: channelToFreq(int(cfg.channel || 0), bk),
+					width_mhz: htmodeToWidth(cfg.htmode),
+					htmode: cfg.htmode || '',
+					generation: htmodeToGen(cfg.htmode, bk),
+					txpower_dbm: cfg.txpower ? int(cfg.txpower) : null,
+					noise_dbm: null,
+					rx_bytes: 0,
+					tx_bytes: 0,
+					ifaces: []
+				};
+				push(radioOrder, dev);
+			} else {
+				radioMap[dev].up = !!rd.up;
+				radioMap[dev].disabled = !!rd.disabled;
+				if (cfg.htmode) {
+					radioMap[dev].htmode = cfg.htmode;
+					radioMap[dev].width_mhz = htmodeToWidth(cfg.htmode);
+					radioMap[dev].generation = htmodeToGen(cfg.htmode, radioMap[dev].band_key);
+				}
+				if (cfg.channel && int(cfg.channel) > 0)
+					radioMap[dev].channel = int(cfg.channel);
+			}
+
+			for (let vif in (rd.interfaces || [])) {
+				let vcfg = vif.config || {};
+				let ifname = vif.ifname || '';
+				let item = {
+					ifname,
+					ssid: vcfg.ssid || '',
+					encryption: vcfg.encryption || 'none',
+					network: (vcfg.network && length(vcfg.network) > 0) ? vcfg.network[0] : 'lan',
+					up: !!rd.up && !vcfg.disabled,
+					rx_bytes: isSafeIface(ifname) ? (readNum(`/sys/class/net/${ifname}/statistics/rx_bytes`) || 0) : 0,
+					tx_bytes: isSafeIface(ifname) ? (readNum(`/sys/class/net/${ifname}/statistics/tx_bytes`) || 0) : 0,
+					clients_count: 0
+				};
+				push(radioMap[dev].ifaces, item);
+				radioMap[dev].rx_bytes += item.rx_bytes;
+				radioMap[dev].tx_bytes += item.tx_bytes;
+				if (ifname)
+					ifaceToMeta[ifname] = { radio: radioMap[dev], iface: item };
+			}
+		}
+	}
+
+	// Fallback / supplement from UCI wifi-iface when ubus wireless status was empty (e.g. sysroot)
+	let hasAnyIface = false;
+	for (let dev in radioOrder) {
+		if (length(radioMap[dev].ifaces) > 0) {
+			hasAnyIface = true;
+			break;
+		}
+	}
+	if (!hasAnyIface) {
+		try {
+			let idx = 0;
+			u.foreach('wireless', 'wifi-iface', (s) => {
+				if (s.disabled == '1')
+					return;
+				let dev = s.device || ('radio' + idx);
+				let bk = lc(u.get('wireless', dev, 'band') || '');
+				if (!radioMap[dev]) {
+					radioMap[dev] = {
+						device: dev,
+						band_key: bk || '2g',
+						band: bandLabel(bk || '2g', null),
+						up: true,
+						disabled: false,
+						channel: null,
+						freq_mhz: null,
+						width_mhz: 20,
+						htmode: '',
+						generation: 'Wi-Fi',
+						txpower_dbm: null,
+						noise_dbm: null,
+						rx_bytes: 0,
+						tx_bytes: 0,
+						ifaces: []
+					};
+					push(radioOrder, dev);
+				}
+				let ifname = s.ifname || '';
+				let item = {
+					ifname,
+					ssid: s.ssid || '',
+					encryption: s.encryption || 'none',
+					network: s.network || 'lan',
+					up: true,
+					rx_bytes: isSafeIface(ifname) ? (readNum(`/sys/class/net/${ifname}/statistics/rx_bytes`) || 0) : 0,
+					tx_bytes: isSafeIface(ifname) ? (readNum(`/sys/class/net/${ifname}/statistics/tx_bytes`) || 0) : 0,
+					clients_count: 0
+				};
+				push(radioMap[dev].ifaces, item);
+				if (ifname)
+					ifaceToMeta[ifname] = { radio: radioMap[dev], iface: item };
+				idx++;
+			});
+		} catch (e) {}
+	}
+
+	// Collect iw info + station dump in ONE batched command (or sysroot mock files)
+	let iwInfoRaw = '';
+	let staRaw = '';
+	if (SYSROOT) {
+		iwInfoRaw = readfile(sp('/tmp/zwrt-dash-mock/iw_info.txt')) || '';
+		staRaw = readfile(sp('/tmp/zwrt-dash-mock/iw_stations.txt')) || '';
+	} else {
+		let ifnames = [];
+		for (let ifn in keys(ifaceToMeta)) {
+			if (isSafeIface(ifn))
+				push(ifnames, ifn);
+		}
+		if (!length(ifnames)) {
+			for (let d in (lsdir('/sys/class/net') || [])) {
+				if (match(d, /^(phy\d+-ap\d+|wlan\d+|ra[x0-9]+|apcli\d+)$/) && isSafeIface(d))
+					push(ifnames, d);
+			}
+		}
+		if (length(ifnames) > 0) {
+			let listStr = join(' ', ifnames);
+			iwInfoRaw = runCmd(`for i in ${listStr}; do iw dev "$i" info 2>/dev/null; n=$(iwinfo "$i" info 2>/dev/null | sed -n 's/.*Noise:[[:space:]]*\\(-\\?[0-9]\\+\\).*/\\1/p' | head -n1); [ -n "$n" ] && echo "	noise: $n dBm"; done`);
+			staRaw = runCmd(`for i in ${listStr}; do iw dev "$i" station dump 2>/dev/null; done`);
+		}
+	}
+
+	let iwMap = parseIwInfoBlock(iwInfoRaw);
+	for (let ifn in keys(iwMap)) {
+		let info = iwMap[ifn];
+		let meta = ifaceToMeta[ifn];
+		if (meta && meta.radio) {
+			let r = meta.radio;
+			if (info.channel) r.channel = info.channel;
+			if (info.freq_mhz) {
+				r.freq_mhz = info.freq_mhz;
+				r.band = bandLabel(r.band_key, info.freq_mhz);
+			}
+			if (info.width_mhz) r.width_mhz = info.width_mhz;
+			if (info.txpower_dbm != null) r.txpower_dbm = info.txpower_dbm;
+			if (info.noise_dbm != null) r.noise_dbm = info.noise_dbm;
+			if (info.ssid && !meta.iface.ssid) meta.iface.ssid = info.ssid;
+		}
+	}
+
+	let stations = parseStationDump(staRaw);
+	for (let st in stations) {
+		let meta = ifaceToMeta[st.ifname];
+		if (meta) {
+			st.radio = meta.radio.device;
+			st.band = meta.radio.band;
+			st.band_key = meta.radio.band_key;
+			st.ssid = meta.iface.ssid || '';
+			st.noise_dbm = meta.radio.noise_dbm;
+			meta.iface.clients_count++;
+		} else {
+			st.radio = '';
+			st.band = 'Wi-Fi';
+			st.band_key = '';
+			st.ssid = st.ifname;
+			st.noise_dbm = null;
+		}
+	}
+
+	let radios = [];
+	for (let dev in radioOrder) {
+		let r = radioMap[dev];
+		if (!r.freq_mhz && r.channel)
+			r.freq_mhz = channelToFreq(r.channel, r.band_key);
+		push(radios, r);
+	}
+
+	return {
+		radios,
+		stations_list: stations,
+		stations: length(stations)
+	};
+}
+
+function isMulticastMac(mac) {
+	let first = substr(mac || '', 0, 2);
+	if (!match(first, /^[0-9a-fA-F]{2}$/))
+		return false;
+	let v = hex(first);
+	return v != null && ((v & 1) == 1);
+}
+
+function readBridgeFdb(ports) {
+	let portSet = {};
+	let portMap = {};
+	for (let p in ports) {
+		if (p.role != 'wan') {
+			portSet[p.dev] = true;
+			portMap[p.dev] = p;
+		}
+	}
+
+	let raw = '';
+	if (SYSROOT) {
+		raw = readfile(sp('/tmp/zwrt-dash-mock/bridge_fdb.txt')) || '';
+	} else {
+		raw = runCmd('bridge fdb show 2>/dev/null');
+	}
+
+	let macToPort = {};
+	let portCounts = {};
+
+	for (let line in split(raw, '\n')) {
+		let t = trim(line);
+		if (!t)
+			continue;
+		if (index(t, 'permanent') >= 0 || index(t, 'self') >= 0 || index(t, 'local') >= 0)
+			continue;
+		let m = match(t, /^([0-9a-fA-F:]{17})\s+dev\s+([a-zA-Z0-9._-]+)/);
+		if (!m)
+			continue;
+		let mac = lc(m[1]);
+		let dev = m[2];
+		if (!portSet[dev] || isMulticastMac(mac))
+			continue;
+		if (!macToPort[mac]) {
+			macToPort[mac] = dev;
+			portCounts[dev] = (portCounts[dev] || 0) + 1;
+		}
+	}
+
+	// Fallback to brctl showmacs on minimal routers without iproute2 bridge
+	if (!length(keys(macToPort)) && !SYSROOT && access('/sys/class/net/br-lan/brif') != null) {
+		let portNoMap = {};
+		for (let pdev in (lsdir('/sys/class/net/br-lan/brif') || [])) {
+			if (!portSet[pdev])
+				continue;
+			let pnoRaw = trimStr(readfile(`/sys/class/net/br-lan/brif/${pdev}/port_no`));
+			if (pnoRaw) {
+				let pno = match(pnoRaw, /^0x/i) ? hex(pnoRaw) : int(pnoRaw);
+				if (pno > 0)
+					portNoMap[pno] = pdev;
+			}
+		}
+		if (length(keys(portNoMap)) > 0) {
+			let brOut = runCmd('brctl showmacs br-lan 2>/dev/null');
+			for (let line in split(brOut, '\n')) {
+				let cols = split(replace(trim(line), /\s+/g, ' '), ' ');
+				if (length(cols) < 4 || cols[2] == 'yes')
+					continue;
+				let pno = int(cols[0]);
+				let mac = lc(cols[1]);
+				let dev = portNoMap[pno];
+				if (dev && match(mac, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/) && !isMulticastMac(mac) && !macToPort[mac]) {
+					macToPort[mac] = dev;
+					portCounts[dev] = (portCounts[dev] || 0) + 1;
+				}
+			}
+		}
+	}
+
+	return { macToPort, portCounts, portMap };
+}
+
+function readDhcpAndArp() {
+	let dhcp = {};
+	let arp = {};
+
+	let raw = readfile(sp('/tmp/dhcp.leases')) || '';
+	for (let line in split(raw, '\n')) {
+		let t = trim(line);
+		if (!t)
+			continue;
+		let p = split(replace(t, /\s+/g, ' '), ' ');
+		if (length(p) >= 4) {
+			let mac = lc(p[1]);
+			dhcp[mac] = {
+				mac,
+				ip: p[2],
+				name: (p[3] && p[3] != '*') ? p[3] : '',
+				lease_exp: int(p[0] || 0)
+			};
+		}
+	}
+
+	let arpRaw = readfile(sp('/proc/net/arp')) || '';
+	let first = true;
+	for (let line in split(arpRaw, '\n')) {
+		if (first) {
+			first = false;
+			continue;
+		}
+		let t = trim(line);
+		if (!t)
+			continue;
+		let p = split(replace(t, /\s+/g, ' '), ' ');
+		if (length(p) >= 6) {
+			let ip = p[0];
+			let flags = p[2];
+			let mac = lc(p[3]);
+			if (mac && mac != '00:00:00:00:00:00' && flags != '0x0') {
+				arp[mac] = { ip, dev: p[5] };
+			}
+		}
+	}
+
+	return { dhcp, arp };
+}
+
+function readDashConfig(u) {
+	let aliases = {};
+	let prefs = {
+		unit: 'bits',
+		compact_topo: false,
+		low_power: false,
+		chart_style: 'area'
+	};
+	try {
+		u.foreach('zwrt_dash', 'alias', (s) => {
+			if (!s.mac)
+				return;
+			let mac = lc(trimStr(s.mac));
+			if (!match(mac, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/))
+				return;
+			aliases[mac] = {
+				name: trimStr(s.name || ''),
+				icon: ALLOWED_ICONS[s.icon] ? s.icon : 'auto',
+				ignore_signal_warn: s.ignore_signal_warn == '1'
+			};
+		});
+		let unit = u.get('zwrt_dash', 'ui', 'unit');
+		if (unit == 'bytes' || unit == 'bits')
+			prefs.unit = unit;
+		prefs.compact_topo = u.get('zwrt_dash', 'ui', 'compact_topo') == '1';
+		prefs.low_power = u.get('zwrt_dash', 'ui', 'low_power') == '1';
+		let cs = u.get('zwrt_dash', 'ui', 'chart_style');
+		if (cs == 'bar' || cs == 'area')
+			prefs.chart_style = cs;
+	} catch (e) {}
+	return { aliases, prefs };
+}
+
+function buildUnifiedClients(wifiData, fdbData, netData, aliases) {
+	let byMac = {};
+	let list = [];
+
+	// 1. Active Wi-Fi stations
+	for (let st in (wifiData.stations_list || [])) {
+		let mac = st.mac;
+		let d = netData.dhcp[mac];
+		let a = netData.arp[mac];
+		let al = aliases[mac];
+		let entry = {
+			mac,
+			ip: (d && d.ip) || (a && a.ip) || '',
+			dhcp_name: (d && d.name) || '',
+			alias: (al && al.name) || '',
+			icon: (al && al.icon) || 'auto',
+			ignore_signal_warn: !!(al && al.ignore_signal_warn),
+			type: 'wifi',
+			online: true,
+			radio: st.radio || '',
+			band: st.band || 'Wi-Fi',
+			band_key: st.band_key || '',
+			ssid: st.ssid || '',
+			ifname: st.ifname || '',
+			port: '',
+			port_label: '',
+			port_speed: 0,
+			shared_port: false,
+			signal_dbm: st.signal_dbm,
+			signal_avg_dbm: st.signal_avg_dbm,
+			noise_dbm: st.noise_dbm,
+			rx_rate_mbps: st.rx_rate_mbps,
+			tx_rate_mbps: st.tx_rate_mbps,
+			rx_width_mhz: st.rx_width_mhz,
+			tx_width_mhz: st.tx_width_mhz,
+			rx_mcs: st.rx_mcs,
+			tx_mcs: st.tx_mcs,
+			generation: st.generation || 'Legacy',
+			rx_bytes: st.rx_bytes || 0,
+			tx_bytes: st.tx_bytes || 0,
+			tx_packets: st.tx_packets || 0,
+			tx_retries: st.tx_retries || 0,
+			tx_failed: st.tx_failed || 0,
+			connected_sec: st.connected_sec || 0,
+			inactive_ms: st.inactive_ms || 0,
+			wmm: !!st.wmm
+		};
+		byMac[mac] = entry;
+		push(list, entry);
+	}
+
+	// 2. Wired hosts via Bridge FDB (exclude already seen Wi-Fi MACs)
+	let fdbPortWiredCount = {};
+	for (let mac in keys(fdbData.macToPort)) {
+		if (byMac[mac])
+			continue;
+		let pdev = fdbData.macToPort[mac];
+		fdbPortWiredCount[pdev] = (fdbPortWiredCount[pdev] || 0) + 1;
+	}
+	for (let mac in keys(fdbData.macToPort)) {
+		if (byMac[mac])
+			continue;
+		let pdev = fdbData.macToPort[mac];
+		let pinfo = fdbData.portMap[pdev];
+		let shared = (fdbPortWiredCount[pdev] || 0) > 1;
+		let d = netData.dhcp[mac];
+		let a = netData.arp[mac];
+		let al = aliases[mac];
+		let entry = {
+			mac,
+			ip: (d && d.ip) || (a && a.ip) || '',
+			dhcp_name: (d && d.name) || '',
+			alias: (al && al.name) || '',
+			icon: (al && al.icon) || 'auto',
+			ignore_signal_warn: false,
+			type: 'wired',
+			online: true,
+			radio: '',
+			band: '有线',
+			band_key: 'wired',
+			ssid: '',
+			ifname: pdev,
+			port: pdev,
+			port_label: pinfo ? pinfo.label : uc(pdev),
+			port_speed: pinfo ? pinfo.speed : 0,
+			shared_port: shared,
+			signal_dbm: null,
+			signal_avg_dbm: null,
+			noise_dbm: null,
+			rx_rate_mbps: (!shared && pinfo && pinfo.speed) ? pinfo.speed : null,
+			tx_rate_mbps: (!shared && pinfo && pinfo.speed) ? pinfo.speed : null,
+			rx_width_mhz: null,
+			tx_width_mhz: null,
+			rx_mcs: '',
+			tx_mcs: '',
+			generation: 'Ethernet',
+			rx_bytes: (!shared && pinfo) ? pinfo.rx_bytes : 0,
+			tx_bytes: (!shared && pinfo) ? pinfo.tx_bytes : 0,
+			tx_packets: 0,
+			tx_retries: 0,
+			tx_failed: 0,
+			connected_sec: 0,
+			inactive_ms: 0,
+			wmm: false
+		};
+		byMac[mac] = entry;
+		push(list, entry);
+	}
+
+	// 3. Remaining DHCP leases not yet seen in iw or FDB (fallback e.g. non-bridge or sysroot)
+	for (let mac in keys(netData.dhcp)) {
+		if (byMac[mac])
+			continue;
+		let d = netData.dhcp[mac];
+		let al = aliases[mac];
+		let entry = {
+			mac,
+			ip: d.ip || '',
+			dhcp_name: d.name || '',
+			alias: (al && al.name) || '',
+			icon: (al && al.icon) || 'auto',
+			ignore_signal_warn: false,
+			type: 'wired',
+			online: true,
+			radio: '',
+			band: 'DHCP',
+			band_key: 'wired',
+			ssid: '',
+			ifname: '',
+			port: '',
+			port_label: 'LAN',
+			port_speed: 0,
+			shared_port: false,
+			signal_dbm: null,
+			signal_avg_dbm: null,
+			noise_dbm: null,
+			rx_rate_mbps: null,
+			tx_rate_mbps: null,
+			rx_width_mhz: null,
+			tx_width_mhz: null,
+			rx_mcs: '',
+			tx_mcs: '',
+			generation: 'LAN',
+			rx_bytes: 0,
+			tx_bytes: 0,
+			tx_packets: 0,
+			tx_retries: 0,
+			tx_failed: 0,
+			connected_sec: 0,
+			inactive_ms: 0,
+			wmm: false
+		};
+		byMac[mac] = entry;
+		push(list, entry);
+	}
+
+	// Provide legacy `name` field for backward compatibility
+	for (let c in list)
+		c.name = c.alias || c.dhcp_name || c.ip || c.mac;
+
+	return {
+		clients: slice(list, 0, 256),
+		total: length(list)
+	};
 }
 
 function readBuildTag() {
@@ -442,6 +1254,15 @@ function readBoardModel() {
 	return m || 'ZWRT Router';
 }
 
+function ensureConfigFile() {
+	let cfgPath = sp('/etc/config/zwrt_dash');
+	if (access(cfgPath) == null) {
+		try {
+			writefile(cfgPath, "config prefs 'ui'\n\toption unit 'bits'\n\toption compact_topo '0'\n\toption low_power '0'\n\toption chart_style 'area'\n");
+		} catch (e) {}
+	}
+}
+
 const methods = {
 	summary: {
 		call: function() {
@@ -463,7 +1284,30 @@ const methods = {
 			let has_zwrt_theme = access(sp('/usr/share/luci/menu.d/luci-theme-zwrt.json')) != null;
 
 			let fm_dev = has_modem ? (u.get('network', 'fm350', 'device') || 'eth2') : '';
-			let wan = readWanSummary(fm_dev);
+			let wan = readWanSummary(board_name, fm_dev);
+			let fm350 = readFm350(fm_dev || wan.iface);
+			let ports = readPhysicalPorts(board_name, fm_dev, wan.iface);
+
+			let defIface = detectDefaultRouteIface();
+			let primaryUplink = (has_modem && (fm350.active || (defIface && defIface == fm_dev))) ? 'fm350' : 'wan';
+			let uplink = primaryUplink == 'fm350' ? {
+				primary: 'fm350',
+				iface: fm350.iface,
+				label: '5G 蜂窝',
+				rx_bytes: fm350.rx_bytes,
+				tx_bytes: fm350.tx_bytes,
+				rx_errors: fm350.rx_errors,
+				tx_errors: fm350.tx_errors
+			} : {
+				primary: 'wan',
+				iface: wan.iface,
+				label: 'WAN 广域网',
+				rx_bytes: wan.rx_bytes,
+				tx_bytes: wan.tx_bytes,
+				rx_errors: wan.rx_errors,
+				tx_errors: wan.tx_errors
+			};
+
 			let up_raw = trimStr(readfile(sp('/proc/uptime')));
 			let load_raw = trimStr(readfile(sp('/proc/loadavg')));
 			let load_parts = split(load_raw, ' ');
@@ -477,10 +1321,24 @@ const methods = {
 			let fastpath = u.get('turboacc', 'config', 'fastpath') || 'disabled';
 			let hw_offload = u.get('turboacc', 'config', 'fastpath_fo_hw') == '1';
 			let tcpcca = trimStr(readfile(sp('/proc/sys/net/ipv4/tcp_congestion_control'))) || 'cubic';
-			let clients = readClients();
+
+			let wifiData = readWifiAndStations(u);
+			let fdbData = readBridgeFdb(ports);
+			let netData = readDhcpAndArp();
+			let dashCfg = readDashConfig(u);
+			let unified = buildUnifiedClients(wifiData, fdbData, netData, dashCfg.aliases);
+
+			// Attach per-port wired client counts
+			let wiredPerPort = {};
+			for (let c in unified.clients) {
+				if (c.type == 'wired' && c.port)
+					wiredPerPort[c.port] = (wiredPerPort[c.port] || 0) + 1;
+			}
+			for (let p in ports)
+				p.clients_count = wiredPerPort[p.dev] || 0;
 
 			return {
-				version: '1.0.0',
+				version: '2.0.0',
 				ts: time(),
 				capabilities: {
 					modem: has_modem,
@@ -492,7 +1350,8 @@ const methods = {
 					turboacc_path,
 					openbox: has_openbox,
 					openclash: has_openclash,
-					zwrt_theme: has_zwrt_theme
+					zwrt_theme: has_zwrt_theme,
+					wireless: length(wifiData.radios) > 0
 				},
 				system: {
 					hostname: trimStr(readfile(sp('/proc/sys/kernel/hostname'))) || 'ZWRT',
@@ -501,6 +1360,7 @@ const methods = {
 					arch,
 					kernel,
 					build_tag: readBuildTag(),
+					lan_ip: readLanIp(u),
 					uptime: int(split(up_raw, ' ')[0] || 0),
 					load: [ load_parts[0] || '0.00', load_parts[1] || '0.00', load_parts[2] || '0.00' ],
 					cpu: readCpuStat(),
@@ -508,9 +1368,10 @@ const methods = {
 					disk: readDiskOverlay()
 				},
 				thermal: readThermalAndFan(),
-				ports: readPhysicalPorts(board_name, fm_dev),
+				ports,
+				uplink,
 				wan,
-				fm350: readFm350(wan.iface),
+				fm350,
 				services: {
 					openbox: openbox_running,
 					openbox_tun,
@@ -519,10 +1380,97 @@ const methods = {
 					hw_offload,
 					tcpcca
 				},
-				wifi: readWifiSummary(u),
-				clients_count: length(clients),
-				clients: slice(clients, 0, 8)
+				wifi: {
+					radios: wifiData.radios,
+					stations: wifiData.stations
+				},
+				clients_count: unified.total,
+				clients: unified.clients,
+				aliases: dashCfg.aliases,
+				prefs: dashCfg.prefs
 			};
+		}
+	},
+
+	set_alias: {
+		args: {
+			mac: 'string',
+			name: 'string',
+			icon: 'string',
+			ignore_signal_warn: true
+		},
+		call: function(req) {
+			let args = (req && req.args) || {};
+			let mac = lc(trimStr(args.mac || ''));
+			if (!match(mac, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/))
+				return { ok: false, error: 'invalid_mac' };
+
+			let cleanName = trimStr(replace(args.name || '', /[\x00-\x1f\x7f]/g, ''));
+			if (length(cleanName) > 48)
+				cleanName = substr(cleanName, 0, 48);
+
+			let icon = trimStr(args.icon || 'auto');
+			if (!ALLOWED_ICONS[icon])
+				icon = 'auto';
+
+			let ignoreWarn = !!args.ignore_signal_warn;
+			let sec = 'a_' + replace(mac, /:/g, '');
+
+			ensureConfigFile();
+			let u = cursor();
+			try {
+				if (!length(cleanName) && icon == 'auto' && !ignoreWarn) {
+					u.delete('zwrt_dash', sec);
+				} else {
+					u.set('zwrt_dash', sec, 'alias');
+					u.set('zwrt_dash', sec, 'mac', mac);
+					u.set('zwrt_dash', sec, 'name', cleanName);
+					u.set('zwrt_dash', sec, 'icon', icon);
+					u.set('zwrt_dash', sec, 'ignore_signal_warn', ignoreWarn ? '1' : '0');
+				}
+				u.commit('zwrt_dash');
+				return { ok: true, mac, name: cleanName, icon, ignore_signal_warn: ignoreWarn };
+			} catch (e) {
+				return { ok: false, error: 'uci_commit_failed' };
+			}
+		}
+	},
+
+	save_prefs: {
+		args: {
+			unit: 'string',
+			compact_topo: true,
+			low_power: true,
+			chart_style: 'string'
+		},
+		call: function(req) {
+			let args = (req && req.args) || {};
+			let unit = (args.unit == 'bytes') ? 'bytes' : 'bits';
+			let chartStyle = (args.chart_style == 'bar') ? 'bar' : 'area';
+			let compactTopo = !!args.compact_topo;
+			let lowPower = !!args.low_power;
+
+			ensureConfigFile();
+			let u = cursor();
+			try {
+				u.set('zwrt_dash', 'ui', 'prefs');
+				u.set('zwrt_dash', 'ui', 'unit', unit);
+				u.set('zwrt_dash', 'ui', 'compact_topo', compactTopo ? '1' : '0');
+				u.set('zwrt_dash', 'ui', 'low_power', lowPower ? '1' : '0');
+				u.set('zwrt_dash', 'ui', 'chart_style', chartStyle);
+				u.commit('zwrt_dash');
+				return {
+					ok: true,
+					prefs: {
+						unit,
+						compact_topo: compactTopo,
+						low_power: lowPower,
+						chart_style: chartStyle
+					}
+				};
+			} catch (e) {
+				return { ok: false, error: 'uci_commit_failed' };
+			}
 		}
 	}
 };

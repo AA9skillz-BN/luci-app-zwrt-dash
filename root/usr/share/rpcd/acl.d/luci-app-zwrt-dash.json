@@ -1,10 +1,15 @@
 {
 	"luci-app-zwrt-dash": {
-		"description": "Grant read-only telemetry access to ZWRT hardware dashboard",
+		"description": "Grant telemetry read and dashboard preference write access to ZWRT Dashboard",
 		"read": {
 			"ubus": {
 				"luci.zwrt_dash": [ "summary" ],
 				"luci.ap3000m_dash": [ "summary" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"luci.zwrt_dash": [ "set_alias", "save_prefs" ]
 			}
 		}
 	}

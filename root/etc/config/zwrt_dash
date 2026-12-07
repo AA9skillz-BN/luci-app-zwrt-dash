@@ -1,0 +1,5 @@
+config prefs 'ui'
+	option unit 'bits'
+	option compact_topo '0'
+	option low_power '0'
+	option chart_style 'area'

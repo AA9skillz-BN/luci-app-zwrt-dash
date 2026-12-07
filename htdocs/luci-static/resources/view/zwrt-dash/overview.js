@@ -2,7 +2,17 @@
 'require view';
 'require rpc';
 'require poll';
-'require dom';
+'require zwrt_dash.fmt as zfmt';
+'require zwrt_dash.model as zmodel';
+'require zwrt_dash.charts as zcharts';
+'require zwrt_dash.topology as ztopo';
+'require zwrt_dash.clients as zclients';
+'require zwrt_dash.drawer as zdrawer';
+
+/*
+ * ZWRT Dashboard v2.0 — Multi-Device Live Network Path, CNC Digital Twin & Client Intelligence
+ * SPDX-License-Identifier: MIT (100% original implementation)
+ */
 
 var callSummary = rpc.declare({
 	object: 'luci.zwrt_dash',
@@ -10,304 +20,48 @@ var callSummary = rpc.declare({
 	expect: {}
 });
 
-function fmtBytes(b) {
-	var n = Number(b || 0);
-	if (n < 1024) return n.toFixed(0) + ' B';
-	if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
-	if (n < 1073741824) return (n / 1048576).toFixed(1) + ' MB';
-	return (n / 1073741824).toFixed(2) + ' GB';
+var callSetAlias = rpc.declare({
+	object: 'luci.zwrt_dash',
+	method: 'set_alias',
+	params: [ 'mac', 'name', 'icon', 'ignore_signal_warn' ],
+	expect: {}
+});
+
+var callSavePrefs = rpc.declare({
+	object: 'luci.zwrt_dash',
+	method: 'save_prefs',
+	params: [ 'unit', 'compact_topo', 'low_power', 'chart_style' ],
+	expect: {}
+});
+
+var PREF_STORAGE_KEY = 'zwrt.dash.prefs.v2';
+
+function loadLocalPrefs() {
+	try {
+		var raw = window.localStorage && window.localStorage.getItem(PREF_STORAGE_KEY);
+		if (raw) return JSON.parse(raw);
+	} catch (e) {}
+	return null;
 }
 
-function fmtRate(bps) {
-	var bits = Number(bps || 0) * 8;
-	if (bits < 1000) return bits.toFixed(0) + ' bps';
-	if (bits < 1000000) return (bits / 1000).toFixed(1) + ' Kbps';
-	if (bits < 1000000000) return (bits / 1000000).toFixed(2) + ' Mbps';
-	return (bits / 1000000000).toFixed(2) + ' Gbps';
+function saveLocalPrefs(p) {
+	try {
+		if (window.localStorage)
+			window.localStorage.setItem(PREF_STORAGE_KEY, JSON.stringify(p));
+	} catch (e) {}
 }
 
-function fmtUptime(sec) {
-	var s = Math.max(0, Number(sec || 0));
-	var d = Math.floor(s / 86400);
-	var h = Math.floor((s % 86400) / 3600);
-	var m = Math.floor((s % 3600) / 60);
-	if (d > 0) return d + '天 ' + h + '时 ' + m + '分';
-	if (h > 0) return h + '小时 ' + m + '分';
-	return m + '分钟';
-}
-
-function escSvg(s) {
-	return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-}
-
-function fmtFastpath(sv) {
-	var fp = (sv && sv.fastpath) || 'disabled';
-	if (fp === 'flow_offloading') return sv.hw_offload ? '硬件卸载' : '软件卸载';
-	if (fp === 'fast_classifier' || fp === 'shortcut_fe_cm') return 'Shortcut-FE';
-	if (fp === 'mediatek_hnat') return 'MediaTek HNAT';
-	if (fp === 'qca_nss_ecm') return 'QCA NSS';
-	return '已关闭';
-}
-
-function buildSmoothPath(vals, w, h, maxV) {
-	if (!vals.length) return { line: '', area: '', lastX: 0, lastY: h - 4 };
-	var step = w / Math.max(1, vals.length - 1);
-	var pts = vals.map(function(v, i) {
-		var x = i * step;
-		var y = h - 6 - (Math.max(0, v) / maxV) * (h - 16);
-		return [ x, y ];
-	});
-	var d = 'M' + pts[0][0].toFixed(1) + ',' + pts[0][1].toFixed(1);
-	for (var i = 1; i < pts.length; i++) {
-		var prev = pts[i - 1];
-		var cur = pts[i];
-		var cx = ((prev[0] + cur[0]) / 2).toFixed(1);
-		d += ' C' + cx + ',' + prev[1].toFixed(1) + ' ' + cx + ',' + cur[1].toFixed(1) + ' ' + cur[0].toFixed(1) + ',' + cur[1].toFixed(1);
-	}
-	var last = pts[pts.length - 1];
-	var area = d + ' L' + last[0].toFixed(1) + ',' + h + ' L0,' + h + ' Z';
-	return { line: d, area: area, lastX: last[0], lastY: last[1] };
-}
-
-function renderScope(container, rxHist, txHist) {
-	var w = 520, h = 82;
-	var all = rxHist.concat(txHist);
-	var maxV = Math.max(8192, Math.max.apply(null, all.length ? all : [ 0 ]) * 1.2);
-	var rx = buildSmoothPath(rxHist, w, h, maxV);
-	var tx = buildSmoothPath(txHist, w, h, maxV);
-
-	container.innerHTML =
-		'<svg viewBox="0 0 ' + w + ' ' + h + '" preserveAspectRatio="none">' +
-		'<defs>' +
-		'<linearGradient id="dtRxGrad" x1="0" y1="0" x2="0" y2="1">' +
-		'<stop offset="0%" stop-color="var(--dt-brand,var(--brand,#0086bf))" stop-opacity="0.32"/>' +
-		'<stop offset="100%" stop-color="var(--dt-brand,var(--brand,#0086bf))" stop-opacity="0.01"/>' +
-		'</linearGradient>' +
-		'<linearGradient id="dtTxGrad" x1="0" y1="0" x2="0" y2="1">' +
-		'<stop offset="0%" stop-color="var(--dt-ok,var(--success,#10b981))" stop-opacity="0.26"/>' +
-		'<stop offset="100%" stop-color="var(--dt-ok,var(--success,#10b981))" stop-opacity="0.01"/>' +
-		'</linearGradient>' +
-		'</defs>' +
-		'<line x1="0" y1="22" x2="' + w + '" y2="22" stroke="var(--dt-border,var(--hairline))" stroke-dasharray="4 4"/>' +
-		'<line x1="0" y1="50" x2="' + w + '" y2="50" stroke="var(--dt-border,var(--hairline))" stroke-dasharray="4 4"/>' +
-		(rx.area ? '<path d="' + rx.area + '" fill="url(#dtRxGrad)"/>' : '') +
-		(tx.area ? '<path d="' + tx.area + '" fill="url(#dtTxGrad)"/>' : '') +
-		(rx.line ? '<path d="' + rx.line + '" fill="none" stroke="var(--dt-brand,var(--brand,#0086bf))" stroke-width="2.1" stroke-linecap="round"/>' : '') +
-		(tx.line ? '<path d="' + tx.line + '" fill="none" stroke="var(--dt-ok,var(--success,#10b981))" stroke-width="1.8" stroke-linecap="round"/>' : '') +
-		(rx.line ? '<circle cx="' + rx.lastX.toFixed(1) + '" cy="' + rx.lastY.toFixed(1) + '" r="3.2" fill="var(--dt-brand,var(--brand,#0086bf))"/>' : '') +
-		(tx.line ? '<circle cx="' + tx.lastX.toFixed(1) + '" cy="' + tx.lastY.toFixed(1) + '" r="2.8" fill="var(--dt-ok,var(--success,#10b981))"/>' : '') +
-		'</svg>';
-}
-
-function buildAntennaSvg(bx, by, angle, len) {
-	return '' +
-		'<g transform="translate(' + bx + ' ' + by + ') rotate(' + angle + ')">' +
-		'<ellipse cx="0" cy="3" rx="6.5" ry="3.4" fill="#475569" stroke="var(--dt-al-rim)" stroke-width="0.6"/>' +
-		'<rect x="-4.5" y="-6" width="9" height="9" rx="2" fill="url(#dtAntGrad)" stroke="var(--dt-ant-hi)" stroke-width="0.6"/>' +
-		'<circle cx="0" cy="-6" r="4.8" fill="#1e293b" stroke="var(--dt-ant-hi)" stroke-width="0.7"/>' +
-		'<circle cx="0" cy="-6" r="1.6" fill="#94a3b8"/>' +
-		'<path d="M-4.6,-8 L-6.8,-' + (len - 10) + ' Q-7.2,-' + len + ' 0,-' + len + ' Q7.2,-' + len + ' 6.8,-' + (len - 10) + ' L4.6,-8 Z" fill="url(#dtAntGrad)" stroke="var(--dt-ant-hi)" stroke-width="0.8"/>' +
-		'<line x1="-2.2" y1="-14" x2="-3.4" y2="-' + (len - 10) + '" stroke="var(--dt-ant-hi)" stroke-width="1" stroke-linecap="round"/>' +
-		'<line x1="-4.5" y1="-' + Math.round(len * 0.72) + '" x2="4.5" y2="-' + Math.round(len * 0.72) + '" stroke="rgba(56,189,248,0.45)" stroke-width="1.1"/>' +
-		'</g>';
-}
-
-function buildFanBladesSvg() {
-	var out = '';
-	for (var i = 0; i < 7; i++) {
-		var deg = Math.round(i * (360 / 7));
-		out += '<path d="M0,-6 C11,-12 24,-24 38,-14 C44,-9 40,3 24,5 C14,6 6,2 0,0 Z" fill="url(#dtBladeGrad)" transform="rotate(' + deg + ')"/>';
-	}
-	return out;
-}
-
-function buildChassisSvg(hasModem, hasFan, hasWifi, etchLabel) {
-	var antennas = hasModem ? (
-		buildAntennaSvg(134, 128, -16, 94) +
-		buildAntennaSvg(186, 102, -6, 92) +
-		buildAntennaSvg(274, 102, 6, 92) +
-		buildAntennaSvg(326, 128, 16, 94)
-	) : (hasWifi ? (
-		buildAntennaSvg(160, 115, -12, 82) +
-		buildAntennaSvg(300, 115, 12, 82)
-	) : '');
-
-	var rfWaves = (hasModem || hasWifi) ? (
-		'<g id="dt-rf-waves" transform="translate(230 28)">' +
-		'<path class="dt-rf-arc" d="M-28,12 Q0,-6 28,12" fill="none" stroke="var(--dt-ok,var(--success,#10b981))" stroke-width="1.6" stroke-linecap="round" opacity="0.65"/>' +
-		'<path class="dt-rf-arc dt-rf-arc-2" d="M-44,6 Q0,-18 44,6" fill="none" stroke="var(--dt-brand,var(--brand,#0086bf))" stroke-width="1.4" stroke-linecap="round" opacity="0.45"/>' +
-		'</g>'
-	) : '';
-
-	var fins = '';
-	for (var f = -4; f <= 4; f++) {
-		if (Math.abs(f) <= 1) continue;
-		var off = f * 18;
-		var x1 = 176 + off;
-		var y1 = 125 - off * 0.5;
-		var x2 = 284 + off;
-		var y2 = 179 - off * 0.5;
-		fins += '<line x1="' + x1 + '" y1="' + y1 + '" x2="' + x2 + '" y2="' + y2 + '" stroke="var(--dt-al-groove)" stroke-width="3.2" stroke-linecap="round"/>';
-		fins += '<line x1="' + (x1 + 1) + '" y1="' + (y1 - 1) + '" x2="' + (x2 + 1) + '" y2="' + (y2 - 1) + '" stroke="var(--dt-al-rim)" stroke-width="0.7" opacity="0.55" stroke-linecap="round"/>';
-	}
-
-	var fanBay = hasFan ? (
-		'<g transform="translate(230 152) scale(1 0.52)">' +
-		'<circle cx="0" cy="0" r="50" fill="var(--dt-chamber)" stroke="var(--dt-al-rim)" stroke-width="1.6"/>' +
-		'<circle cx="0" cy="0" r="46" fill="none" stroke="rgba(0,0,0,0.5)" stroke-width="2"/>' +
-		'<g id="dt-fan-rotor" class="dt-fan-rotor">' + buildFanBladesSvg() + '</g>' +
-		'<circle cx="0" cy="0" r="39" fill="none" stroke="var(--dt-al-top-1)" stroke-width="1.8" opacity="0.75"/>' +
-		'<circle cx="0" cy="0" r="27" fill="none" stroke="var(--dt-al-top-1)" stroke-width="1.6" opacity="0.72"/>' +
-		'<line x1="-47" y1="0" x2="47" y2="0" stroke="var(--dt-al-top-1)" stroke-width="1.5" opacity="0.6"/>' +
-		'<line x1="0" y1="-47" x2="0" y2="47" stroke="var(--dt-al-top-1)" stroke-width="1.5" opacity="0.6"/>' +
-		'<circle cx="0" cy="0" r="13" fill="url(#dtTopGrad)" stroke="var(--dt-al-rim)" stroke-width="1.4"/>' +
-		'<circle cx="0" cy="0" r="4.5" fill="var(--brand,#3b82f6)" opacity="0.85"/>' +
-		'</g>'
-	) : (
-		'<g transform="translate(230 152) scale(1 0.52)">' +
-		'<circle cx="0" cy="0" r="34" fill="none" stroke="var(--dt-al-rim)" stroke-width="1.5" opacity="0.55"/>' +
-		'<circle cx="0" cy="0" r="14" fill="var(--brand,#3b82f6)" opacity="0.22"/>' +
-		'</g>'
-	);
-
-	var safeEtch = escSvg((etchLabel || 'ZWRT · ROUTER').slice(0, 16));
-
-	return '' +
-		'<svg class="dt-model-svg" viewBox="0 0 460 296" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="ZWRT Hardware Digital Twin">' +
-		'<defs>' +
-		'<linearGradient id="dtTopGrad" x1="0%" y1="0%" x2="100%" y2="100%">' +
-		'<stop offset="0%" stop-color="var(--dt-al-top-1)"/>' +
-		'<stop offset="100%" stop-color="var(--dt-al-top-2)"/>' +
-		'</linearGradient>' +
-		'<linearGradient id="dtLeftGrad" x1="0%" y1="0%" x2="0%" y2="100%">' +
-		'<stop offset="0%" stop-color="var(--dt-al-left-1)"/>' +
-		'<stop offset="100%" stop-color="var(--dt-al-left-2)"/>' +
-		'</linearGradient>' +
-		'<linearGradient id="dtRightGrad" x1="0%" y1="0%" x2="0%" y2="100%">' +
-		'<stop offset="0%" stop-color="var(--dt-al-right-1)"/>' +
-		'<stop offset="100%" stop-color="var(--dt-al-right-2)"/>' +
-		'</linearGradient>' +
-		'<linearGradient id="dtAntGrad" x1="0%" y1="0%" x2="100%" y2="0%">' +
-		'<stop offset="0%" stop-color="var(--dt-ant-1)"/>' +
-		'<stop offset="100%" stop-color="var(--dt-ant-2)"/>' +
-		'</linearGradient>' +
-		'<linearGradient id="dtBladeGrad" x1="0%" y1="0%" x2="100%" y2="100%">' +
-		'<stop offset="0%" stop-color="var(--dt-blade-1)"/>' +
-		'<stop offset="100%" stop-color="var(--dt-blade-2)"/>' +
-		'</linearGradient>' +
-		'<radialGradient id="dtFloorGlow" cx="50%" cy="50%" r="50%">' +
-		'<stop offset="0%" stop-color="var(--brand,#3b82f6)" stop-opacity="0.28"/>' +
-		'<stop offset="100%" stop-color="var(--brand,#3b82f6)" stop-opacity="0"/>' +
-		'</radialGradient>' +
-		'<clipPath id="dtTopClip"><polygon points="230,90 356,152 230,214 104,152"/></clipPath>' +
-		'</defs>' +
-		'<ellipse id="dt-floor-glow" cx="230" cy="238" rx="158" ry="44" fill="url(#dtFloorGlow)"/>' +
-		rfWaves +
-		antennas +
-		'<polygon points="102,152 230,216 230,272 102,208" fill="url(#dtLeftGrad)" stroke="var(--dt-al-rim)" stroke-width="0.9"/>' +
-		'<polygon points="230,216 358,152 358,208 230,272" fill="url(#dtRightGrad)" stroke="var(--dt-al-rim)" stroke-width="0.9"/>' +
-		'<polygon points="230,88 358,152 230,216 102,152" fill="url(#dtTopGrad)" stroke="var(--dt-al-rim)" stroke-width="1.2"/>' +
-		'<g clip-path="url(#dtTopClip)">' + fins + '</g>' +
-		fanBay +
-		'<g transform="matrix(1 0.5 -1 0.5 174 180)">' +
-		'<text x="0" y="0" font-size="8.5" font-weight="700" letter-spacing="1.4" fill="var(--dt-etch)" font-family="ui-monospace,monospace">' + safeEtch + '</text>' +
-		'</g>' +
-		'<g transform="matrix(1 0.5 0 1 102 152)">' +
-		'<rect x="14" y="16" width="38" height="3.2" rx="1.6" fill="var(--dt-port-recess)" opacity="0.72"/>' +
-		'<rect x="14" y="23" width="38" height="3.2" rx="1.6" fill="var(--dt-port-recess)" opacity="0.72"/>' +
-		'<rect x="14" y="30" width="38" height="3.2" rx="1.6" fill="var(--dt-port-recess)" opacity="0.72"/>' +
-		'<rect id="dt-led-5g-bar" x="18" y="23.8" width="30" height="1.6" rx="0.8" fill="var(--dt-ok,var(--success,#10b981))" opacity="0.75"/>' +
-		'<circle id="dt-led-2g" cx="94" cy="24" r="2.6" fill="#f59e0b"/>' +
-		'<circle id="dt-led-5g" cx="104" cy="24" r="2.6" fill="#38bdf8"/>' +
-		'<circle id="dt-led-nr" cx="114" cy="24" r="2.8" fill="#10b981"/>' +
-		'<text x="88" y="37" font-size="6.2" font-weight="600" fill="var(--dt-etch)" font-family="ui-monospace,monospace">2G 5G NET</text>' +
-		'<circle cx="8" cy="48" r="2.1" fill="var(--dt-port-recess)" stroke="var(--dt-al-rim)" stroke-width="0.5" opacity="0.6"/>' +
-		'</g>' +
-		'<g transform="matrix(1 -0.5 0 1 230 216)">' +
-		'<rect x="14" y="13" width="28" height="23" rx="2.5" fill="var(--dt-port-recess)" stroke="var(--dt-al-rim)" stroke-width="0.85"/>' +
-		'<rect x="18" y="17" width="20" height="14" rx="1" fill="#020617"/>' +
-		'<rect id="dt-port-eth0-led" x="17" y="32" width="6" height="2.4" rx="1" fill="#475569"/>' +
-		'<text x="17" y="45" font-size="6.5" font-weight="700" fill="var(--dt-etch)" font-family="ui-monospace,monospace">LAN</text>' +
-		'<rect x="50" y="13" width="28" height="23" rx="2.5" fill="var(--dt-port-recess)" stroke="var(--dt-al-rim)" stroke-width="0.85"/>' +
-		'<rect x="54" y="17" width="20" height="14" rx="1" fill="#020617"/>' +
-		'<rect id="dt-port-eth1-led" x="53" y="32" width="6" height="2.4" rx="1" fill="#475569"/>' +
-		'<text x="55" y="45" font-size="6.5" font-weight="700" fill="var(--dt-etch)" font-family="ui-monospace,monospace">WAN</text>' +
-		'<rect x="88" y="21" width="21" height="9" rx="4.5" fill="var(--dt-port-recess)" stroke="var(--dt-al-rim)" stroke-width="0.9"/>' +
-		'<rect x="92" y="24.5" width="13" height="2" rx="1" fill="#94a3b8"/>' +
-		'<circle cx="98.5" cy="15.5" r="1.8" fill="var(--ok,#10b981)"/>' +
-		'<text x="90" y="41" font-size="6.2" font-weight="700" fill="var(--dt-etch)" font-family="ui-monospace,monospace">PWR</text>' +
-		'<circle cx="117" cy="25.5" r="1.7" fill="var(--dt-port-recess)" stroke="var(--dt-al-rim)" stroke-width="0.5"/>' +
-		'<circle cx="120" cy="48" r="2.1" fill="var(--dt-port-recess)" stroke="var(--dt-al-rim)" stroke-width="0.5" opacity="0.6"/>' +
-		'</g>' +
-		'<line x1="230" y1="216" x2="230" y2="272" stroke="var(--dt-al-rim)" stroke-width="1.2" opacity="0.8"/>' +
-		'</svg>';
-}
-
-function makeDonutGauge(title, initialSub, accentClass) {
-	var r = 31;
-	var c = 2 * Math.PI * r;
-	var pctEl = E('div', { 'class': 'dt-gauge-pct' }, '0%');
-	var subEl = E('div', { 'class': 'dt-gauge-sub' }, initialSub || '—');
-	var ringWrap = E('div', { 'class': 'dt-gauge-ring' });
-	ringWrap.innerHTML =
-		'<svg viewBox="0 0 76 76">' +
-		'<circle class="dt-gauge-bg" cx="38" cy="38" r="' + r + '"/>' +
-		'<circle class="dt-gauge-fg ' + (accentClass || '') + '" cx="38" cy="38" r="' + r + '" stroke-dasharray="' + c.toFixed(1) + '" stroke-dashoffset="' + c.toFixed(1) + '"/>' +
-		'</svg>';
-	ringWrap.appendChild(pctEl);
-	var fg = ringWrap.querySelector('.dt-gauge-fg');
-
-	return {
-		el: E('div', { 'class': 'dt-gauge' }, [
-			ringWrap,
-			E('div', { 'class': 'dt-gauge-name' }, title),
-			subEl
-		]),
-		set: function(pct, subText, warnThreshold) {
-			var p = Math.max(0, Math.min(100, Math.round(Number(pct || 0))));
-			fg.setAttribute('stroke-dashoffset', (c * (1 - p / 100)).toFixed(1));
-			var cls = 'dt-gauge-fg ' + (accentClass || '');
-			if (p >= (warnThreshold || 85)) cls = 'dt-gauge-fg is-err';
-			else if (p >= ((warnThreshold || 85) - 15)) cls = 'dt-gauge-fg is-warn';
-			fg.setAttribute('class', cls);
-			pctEl.textContent = p + '%';
-			if (subText != null) subEl.textContent = subText;
-		}
+function kpiIconSvg(kind) {
+	var paths = {
+		uplink: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 10h8M8 14h5"/>',
+		cpu: '<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>',
+		mem: '<rect x="3" y="7" width="18" height="10" rx="2"/><path d="M7 10v4M11 10v4M15 10v4"/>',
+		thermal: '<path d="M14 14.76V5a2 2 0 1 0-4 0v9.76a4 4 0 1 0 4 0z"/>',
+		wifi: '<path d="M5 12.55a11 11 0 0 1 14.08 0M8.53 16.11a6 6 0 0 1 6.95 0M12 20h.01"/>',
+		signal: '<path d="M4 18h2M9 14v4M14 10v8M19 6v12"/>',
+		storage: '<ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 1.66 3.58 3 8 3s8-1.34 8-3V6"/><path d="M4 12c0 1.66 3.58 3 8 3s8-1.34 8-3"/>'
 	};
-}
-
-function buildPhotoDigitalTwin(imgSrc) {
-	var overlay =
-		'<svg class="dt-photo-overlay" viewBox="0 0 1000 745" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
-		'<defs>' +
-		'<radialGradient id="dtHaloPink"><stop offset="0%" stop-color="#f43f5e" stop-opacity="0.95"/><stop offset="100%" stop-color="#f43f5e" stop-opacity="0"/></radialGradient>' +
-		'<radialGradient id="dtHaloBlue"><stop offset="0%" stop-color="#3b82f6" stop-opacity="0.95"/><stop offset="100%" stop-color="#3b82f6" stop-opacity="0"/></radialGradient>' +
-		'<radialGradient id="dtHaloAmber"><stop offset="0%" stop-color="#facc15" stop-opacity="0.95"/><stop offset="100%" stop-color="#facc15" stop-opacity="0"/></radialGradient>' +
-		'<radialGradient id="dtHaloWhite"><stop offset="0%" stop-color="#e0f2fe" stop-opacity="0.95"/><stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/></radialGradient>' +
-		'<radialGradient id="dtHaloPort"><stop offset="0%" stop-color="#10b981" stop-opacity="0.92"/><stop offset="100%" stop-color="#10b981" stop-opacity="0"/></radialGradient>' +
-		'<linearGradient id="dtVentGrad" x1="0%" y1="100%" x2="100%" y2="0%">' +
-		'<stop offset="0%" stop-color="#38bdf8" stop-opacity="0"/>' +
-		'<stop offset="50%" stop-color="#38bdf8" stop-opacity="0.75"/>' +
-		'<stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>' +
-		'</linearGradient>' +
-		'</defs>' +
-		'<circle id="dt-halo-nr" class="dt-led-halo" cx="884.6" cy="398.1" r="17" fill="url(#dtHaloPink)"/>' +
-		'<circle id="dt-halo-sys" class="dt-led-halo" cx="896.7" cy="379.7" r="17" fill="url(#dtHaloBlue)" style="animation-delay:.4s"/>' +
-		'<circle id="dt-halo-2g" class="dt-led-halo" cx="909.9" cy="360.0" r="17" fill="url(#dtHaloAmber)" style="animation-delay:.8s"/>' +
-		'<circle id="dt-halo-5g" class="dt-led-halo" cx="922.8" cy="339.6" r="17" fill="url(#dtHaloWhite)" style="animation-delay:1.2s"/>' +
-		'<line id="dt-vent-glow" class="dt-vent-glow" x1="802" y1="615" x2="948" y2="412" stroke="url(#dtVentGrad)" stroke-width="5" stroke-linecap="round"/>' +
-		'<circle id="dt-port-eth0-halo" class="dt-led-halo is-off" cx="238" cy="532" r="22" fill="url(#dtHaloPort)"/>' +
-		'<circle id="dt-port-eth1-halo" class="dt-led-halo is-off" cx="422" cy="583" r="22" fill="url(#dtHaloPort)"/>' +
-		'</svg>';
-
-	return '' +
-		'<div class="dt-photo-stage">' +
-		'<div class="dt-photo-aura"></div>' +
-		'<div class="dt-photo-frame">' +
-		'<img class="dt-photo-img" src="' + imgSrc + '" alt="AirPi AP3000M CNC Aluminum 5G CPE">' +
-		overlay +
-		'</div>' +
-		'</div>';
+	return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' + (paths[kind] || paths.uplink) + '</svg>';
 }
 
 return view.extend({
@@ -317,460 +71,634 @@ return view.extend({
 
 	render: function(initial) {
 		if (!document.getElementById('zwrt-dash-css')) {
-			document.head.appendChild(E('link', {
-				'id': 'zwrt-dash-css',
-				'rel': 'stylesheet',
-				'href': L.resource('view/zwrt-dash/overview.css') + '?v=1.0.0'
-			}));
+			var link = document.createElement('link');
+			link.id = 'zwrt-dash-css';
+			link.rel = 'stylesheet';
+			link.href = L.resource('view/zwrt-dash/overview.css') + '?v=2.0.0';
+			document.head.appendChild(link);
 		}
 
-		var prevCpu = null;
-		var prevNet = null;
-		var rxHist = [];
-		var txHist = [];
-		var initCaps = (initial && initial.capabilities) || {};
-		var initSys = (initial && initial.system) || {};
-		var initWifi = (initial && initial.wifi) || {};
-		var initHasModem = !!(initCaps.modem || (initial && initial.fm350 && initial.fm350.available));
-		var initHasFan = !!(initCaps.fan || (initial && initial.thermal && initial.thermal.has_fan));
-		var initHasWifi = (initWifi.radios || []).length > 0;
-		var isAp3000m = initSys.board_name === 'airpi,ap3000m' ||
-			/ap3000m/i.test(String(initSys.model || '') + ' ' + String(initSys.hostname || ''));
+		var imgUrl = L.resource('view/zwrt-dash/ap3000m-model.png');
+		var store = zmodel.createStore();
+		var serverPrefs = (initial && initial.prefs) || {};
+		var localPrefs = loadLocalPrefs() || {};
+		var prefs = {
+			unit: serverPrefs.unit || localPrefs.unit || 'bits',
+			compact_topo: serverPrefs.compact_topo != null ? !!serverPrefs.compact_topo : !!localPrefs.compact_topo,
+			low_power: serverPrefs.low_power != null ? !!serverPrefs.low_power : !!localPrefs.low_power,
+			chart_style: serverPrefs.chart_style || localPrefs.chart_style || 'area'
+		};
 
-		/* ==================== Tier 1: Hardware Digital Twin Stage ==================== */
-		var stageTitle = E('h2', { 'class': 'dt-stage-title' }, initSys.model || initSys.hostname || 'ZWRT');
-		var liveBadge = E('span', { 'class': 'dt-live-badge' }, [
-			E('span', { 'class': 'dt-live-dot' }),
-			E('span', {}, '正在读取…')
-		]);
-		var uptimeTag = E('span', { 'class': 'dt-uptime-tag' }, '');
-		var quickNav = E('div', { 'class': 'dt-quick-nav' });
+		var root = E('div', { 'class': 'dt-page zd-page' });
+		root.innerHTML = '' +
+			'<header class="zd-hero">' +
+			'<div class="zd-hero-left">' +
+			'<div class="zd-orb is-ok" data-zd="orb"><span class="zd-orb-core"></span></div>' +
+			'<div class="zd-hero-copy">' +
+			'<h2 class="zd-hero-title" data-zd="headline">正在加载遥测…</h2>' +
+			'<div class="zd-hero-sub" data-zd="subtitle">ZWRT 硬件仪表盘 v2.0</div>' +
+			'</div>' +
+			'</div>' +
+			'<div class="zd-hero-controls">' +
+			'<span class="zd-live-pill" data-zd="live-pill"><i class="zd-live-dot"></i><span>实时刷新</span></span>' +
+			'<div class="zd-seg-ctrl" role="group" aria-label="速率单位">' +
+			'<button type="button" data-act="unit" data-val="bits">bps</button>' +
+			'<button type="button" data-act="unit" data-val="bytes">B/s</button>' +
+			'</div>' +
+			'<button type="button" class="zd-ctrl-btn" data-act="low-power" title="关闭流光动效并降低轮询频率">节能模式</button>' +
+			'</div>' +
+			'</header>' +
 
-		/* Left HUD: Uplink (5G or WAN) + Physical Ports */
-		var uplinkKickerText = E('span', {}, initHasModem ? '5G 蜂窝上行' : 'WAN 广域网上行');
-		var uplinkScoreEl = E('span', { 'class': 'dt-hud-accent' }, '—');
-		var carrierEl = E('div', { 'class': 'dt-5g-carrier' }, initHasModem ? 'FM350-GL' : '正在检测链路');
-		var carrierSubEl = E('div', { 'class': 'dt-5g-sub' }, '正在读取遥测…');
-		var bars = [];
-		var barHeights = [ 6, 10, 14, 19, 24 ];
-		for (var b = 0; b < 5; b++)
-			bars.push(E('span', { 'class': 'dt-sig-bar', 'style': 'height:' + barHeights[b] + 'px' }));
-		var barsWrap = E('div', { 'class': 'dt-sig-bars' }, bars);
+			'<section class="zd-kpi-strip" data-zd="kpi-strip"></section>' +
 
-		var rfK1 = E('div', { 'class': 'dt-rf-k' }, initHasModem ? 'RSRP' : '物理接口');
-		var rfK2 = E('div', { 'class': 'dt-rf-k' }, initHasModem ? 'SINR' : '默认网关');
-		var rfK3 = E('div', { 'class': 'dt-rf-k' }, initHasModem ? 'RSRQ' : '协议');
-		var rfV1 = E('div', { 'class': 'dt-rf-v' }, '—');
-		var rfV2 = E('div', { 'class': 'dt-rf-v' }, '—');
-		var rfV3 = E('div', { 'class': 'dt-rf-v' }, '—');
-		var uplinkMeta = E('div', { 'class': 'dt-meta-line' });
-		var portList = E('div', { 'class': 'dt-port-list' });
-		var portsStateEl = E('span', { 'class': 'dt-hud-accent is-brand' }, '实时链路');
+			'<section class="zd-panel zd-topo-panel">' +
+			'<div class="zd-card-head">' +
+			'<div class="zd-card-title-grp">' +
+			'<span class="zd-card-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg></span>' +
+			'<h3>实时网络拓扑</h3>' +
+			'<span class="zd-head-hint" data-zd="topo-hint">点击任意节点展开侧滑详情抽屉</span>' +
+			'</div>' +
+			'<div class="zd-head-actions">' +
+			'<button type="button" class="zd-ctrl-btn" data-act="compact-topo">紧凑拓扑</button>' +
+			'</div>' +
+			'</div>' +
+			'<div class="zd-topo-host" data-zd="topo-host"></div>' +
+			'</section>' +
 
-		/* Center Hardware Model (AirPi AP3000M CNC Photo Twin or Universal ZWRT Chassis SVG) */
-		var modelHost = E('div', { 'class': 'dt-model-wrap' });
-		if (isAp3000m) {
-			modelHost.innerHTML = buildPhotoDigitalTwin(L.resource('view/zwrt-dash/ap3000m-model.png') + '?v=1');
-		} else {
-			var etch = 'ZWRT · ' + String(initSys.arch || 'OS').toUpperCase();
-			modelHost.innerHTML = buildChassisSvg(initHasModem, initHasFan, initHasWifi, etch);
-		}
-		var modelCaption = E('div', { 'class': 'dt-model-caption' },
-			isAp3000m ? 'AIRPI AP3000M · CNC 5G CPE' : ('ZWRT · ' + (initSys.model || 'HARDWARE TWIN')));
-		modelHost.appendChild(modelCaption);
+			'<section class="zd-bento-mid">' +
+			'<div class="zd-panel zd-chart-panel">' +
+			'<div class="zd-card-head">' +
+			'<div class="zd-card-title-grp">' +
+			'<span class="zd-card-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg></span>' +
+			'<h3>吞吐量趋势</h3>' +
+			'<span class="zd-head-hint">近 5 分钟 · 悬停查看精确时刻</span>' +
+			'</div>' +
+			'<div class="zd-head-actions">' +
+			'<span class="zd-legend"><i class="zd-leg-dl"></i>下载</span>' +
+			'<span class="zd-legend"><i class="zd-leg-ul"></i>上传</span>' +
+			'<div class="zd-seg-ctrl" role="group" aria-label="图表样式">' +
+			'<button type="button" data-act="chart-style" data-val="area">曲线</button>' +
+			'<button type="button" data-act="chart-style" data-val="bar">柱状</button>' +
+			'</div>' +
+			'</div>' +
+			'</div>' +
+			'<div class="zd-lanes-host" data-zd="lanes-host"></div>' +
+			'</div>' +
 
-		/* Right HUD: Thermal & Fan + Wireless & LAN */
-		var fanStateEl = E('span', { 'class': 'dt-hud-accent is-brand' }, '—');
-		var thermalGrid = E('div', { 'class': 'dt-thermal-grid' });
-		var wifiCountEl = E('span', { 'class': 'dt-hud-accent' }, '0 在线');
-		var wifiList = E('div', { 'class': 'dt-wifi-list' });
+			'<div class="zd-mid-right" data-zd="mid-right"></div>' +
+			'</section>' +
 
-		var stage = E('section', { 'class': 'dt-stage' }, [
-			E('div', { 'class': 'dt-stage-top' }, [
-				E('div', { 'class': 'dt-stage-id' }, [ stageTitle, liveBadge, uptimeTag ]),
-				quickNav
-			]),
-			E('div', { 'class': 'dt-stage-grid' }, [
-				E('div', { 'class': 'dt-hud-col' }, [
-					E('div', { 'class': 'dt-hud-block' }, [
-						E('div', { 'class': 'dt-hud-kicker' }, [ uplinkKickerText, uplinkScoreEl ]),
-						E('div', { 'class': 'dt-5g-headline' }, [
-							E('div', {}, [ carrierEl, carrierSubEl ]),
-							barsWrap
-						]),
-						E('div', { 'class': 'dt-rf-grid' }, [
-							E('div', { 'class': 'dt-rf-cell' }, [ rfK1, rfV1 ]),
-							E('div', { 'class': 'dt-rf-cell' }, [ rfK2, rfV2 ]),
-							E('div', { 'class': 'dt-rf-cell' }, [ rfK3, rfV3 ])
-						]),
-						uplinkMeta
-					]),
-					E('div', { 'class': 'dt-hud-block' }, [
-						E('div', { 'class': 'dt-hud-kicker' }, [ E('span', {}, '物理接口状态'), portsStateEl ]),
-						portList
-					])
-				]),
-				modelHost,
-				E('div', { 'class': 'dt-hud-col' }, [
-					E('div', { 'class': 'dt-hud-block' }, [
-						E('div', { 'class': 'dt-hud-kicker' }, [ E('span', {}, '核心散热与风扇'), fanStateEl ]),
-						thermalGrid
-					]),
-					E('div', { 'class': 'dt-hud-block' }, [
-						E('div', { 'class': 'dt-hud-kicker' }, [ E('span', {}, '无线与局域网'), wifiCountEl ]),
-						wifiList
-					])
-				])
-			])
-		]);
+			'<section class="zd-panel zd-clients-panel" data-zd="clients-host"></section>';
 
-		/* ==================== Tier 2: Full-Width Telemetry Oscilloscope Ribbon ==================== */
-		var rxRateEl = E('div', { 'class': 'dt-speed-num is-rx' }, '0 Kbps');
-		var txRateEl = E('div', { 'class': 'dt-speed-num is-tx' }, '0 Kbps');
-		var rxSumEl = E('div', { 'class': 'dt-speed-sum' }, '累计 0 MB');
-		var txSumEl = E('div', { 'class': 'dt-speed-sum' }, '累计 0 MB');
-		var scopeWrap = E('div', { 'class': 'dt-scope-wrap' });
-		var railLeft = E('div', { 'class': 'dt-rail-group' });
-		var railRight = E('div', { 'class': 'dt-rail-group' });
+		var latestData = null;
+		var latestDerived = null;
+		var pollTick = 0;
 
-		var ribbon = E('section', { 'class': 'dt-ribbon' }, [
-			E('div', { 'class': 'dt-ribbon-main' }, [
-				E('div', { 'class': 'dt-speed-pair' }, [
-					E('div', { 'class': 'dt-speed-col' }, [
-						E('div', { 'class': 'dt-speed-tag' }, '↓ 实时下载'),
-						rxRateEl,
-						rxSumEl
-					]),
-					E('div', { 'class': 'dt-speed-col' }, [
-						E('div', { 'class': 'dt-speed-tag' }, '↑ 实时上传'),
-						txRateEl,
-						txSumEl
-					])
-				]),
-				scopeWrap
-			]),
-			E('div', { 'class': 'dt-status-rail' }, [ railLeft, railRight ])
-		]);
-
-		/* ==================== Tier 3: Minimalist 3-Column Hairline Console ==================== */
-		var cpuGauge = makeDonutGauge('CPU', '负载 —', '');
-		var memGauge = makeDonutGauge('内存', '可用 —', 'is-ok');
-		var diskGauge = makeDonutGauge('存储', '剩余 —', 'is-violet');
-		var clientsBadge = E('span', { 'class': 'dt-col-badge' }, '0 台');
-		var clientsBox = E('div', { 'class': 'dt-clients' });
-		var archBadge = E('span', { 'class': 'dt-col-badge' }, initSys.arch || 'ZWRT');
-		var specsBox = E('div', { 'class': 'dt-specs' });
-
-		var consoleBar = E('section', { 'class': 'dt-console' }, [
-			E('div', { 'class': 'dt-col' }, [
-				E('div', { 'class': 'dt-col-head' }, [
-					E('h3', { 'class': 'dt-col-title' }, '系统资源'),
-					E('span', { 'class': 'dt-col-badge' }, '实时采样')
-				]),
-				E('div', { 'class': 'dt-gauges' }, [ cpuGauge.el, memGauge.el, diskGauge.el ])
-			]),
-			E('div', { 'class': 'dt-col' }, [
-				E('div', { 'class': 'dt-col-head' }, [
-					E('h3', { 'class': 'dt-col-title' }, '活跃终端'),
-					clientsBadge
-				]),
-				clientsBox
-			]),
-			E('div', { 'class': 'dt-col' }, [
-				E('div', { 'class': 'dt-col-head' }, [
-					E('h3', { 'class': 'dt-col-title' }, '设备铭牌'),
-					archBadge
-				]),
-				specsBox
-			])
-		]);
-
-		function update(d) {
-			if (!d || !d.system) return;
-			var sys = d.system;
-			var caps = d.capabilities || {};
-			var fm = d.fm350 || {};
-			var wan = d.wan || {};
-			var th = d.thermal || {};
-			var sv = d.services || {};
-			var wf = d.wifi || {};
-			var ports = d.ports || [];
-			var hasModem = !!(caps.modem || fm.available);
-			var netDev = hasModem ? fm : wan;
-			var online = hasModem ? (!!fm.active && !!fm.ipv4) : (!!wan.up || !!wan.ipv4);
-
-			/* Stage Top Bar */
-			stageTitle.textContent = sys.model || sys.hostname || 'ZWRT';
-			liveBadge.className = 'dt-live-badge' + (online ? '' : ' is-warn');
-			liveBadge.lastChild.textContent = hasModem ? (online ? '5G NR 在线' : '等待拨号') : (online ? 'WAN 在线' : '等待联网');
-			uptimeTag.textContent = '已运行 ' + fmtUptime(sys.uptime);
-
-			quickNav.innerHTML = '';
-			if (hasModem) quickNav.appendChild(E('a', { 'class': 'dt-qlink', 'href': L.url('admin/modem/fm350') }, 'FM350'));
-			if (caps.openbox) quickNav.appendChild(E('a', { 'class': 'dt-qlink', 'href': L.url('admin/services/openbox') }, 'Open-Box'));
-			if (caps.openclash) quickNav.appendChild(E('a', { 'class': 'dt-qlink', 'href': L.url('admin/services/openclash') }, 'OpenClash'));
-			if (caps.turboacc) quickNav.appendChild(E('a', { 'class': 'dt-qlink', 'href': L.url(caps.turboacc_path || 'admin/network/zwrt-turboacc') }, '加速'));
-			if (caps.fan) quickNav.appendChild(E('a', { 'class': 'dt-qlink', 'href': L.url(caps.fan_path || 'admin/status/zwrt-fancontrol') }, '风扇'));
-			if (caps.ota) quickNav.appendChild(E('a', { 'class': 'dt-qlink', 'href': L.url(caps.ota_path || 'admin/system/zwrt-ota') }, 'OTA'));
-			quickNav.appendChild(E('a', { 'class': 'dt-qlink', 'href': L.url('admin/network/network') }, '接口'));
-			quickNav.appendChild(E('a', { 'class': 'dt-qlink', 'href': L.url('admin/status/overview') }, '原生详览'));
-
-			/* Drive Live Digital Twin Overlay */
-			var pwm = th.fan_pwm != null ? Number(th.fan_pwm) : 0;
-			var fanDur = Math.max(0.45, 3.2 - (pwm / 255) * 2.75).toFixed(2) + 's';
-
-			var ventGlow = modelHost.querySelector('#dt-vent-glow');
-			if (ventGlow) {
-				ventGlow.classList.toggle('is-stopped', pwm <= 5);
-				if (pwm > 5) ventGlow.style.setProperty('--fan-dur', fanDur);
-			}
-			var rotor = modelHost.querySelector('#dt-fan-rotor');
-			if (rotor) {
-				rotor.classList.toggle('is-stopped', pwm <= 5);
-				if (pwm > 5) rotor.style.setProperty('--fan-dur', fanDur);
-			}
-			var rfWaveGroup = modelHost.querySelector('#dt-rf-waves');
-			if (rfWaveGroup)
-				rfWaveGroup.classList.toggle('dt-rf-off', !online);
-
-			var has2g = (wf.radios || []).some(function(r) { return r.band === '2.4 GHz'; });
-			var has5g = (wf.radios || []).some(function(r) { return r.band === '5 GHz'; });
-
-			var haloNr = modelHost.querySelector('#dt-halo-nr');
-			var haloSys = modelHost.querySelector('#dt-halo-sys');
-			var halo2g = modelHost.querySelector('#dt-halo-2g');
-			var halo5g = modelHost.querySelector('#dt-halo-5g');
-			if (haloNr) haloNr.classList.toggle('is-off', !online);
-			if (haloSys) haloSys.classList.toggle('is-off', false);
-			if (halo2g) halo2g.classList.toggle('is-off', !has2g);
-			if (halo5g) halo5g.classList.toggle('is-off', !has5g);
-
-			var ledNr = modelHost.querySelector('#dt-led-nr');
-			var ledBar = modelHost.querySelector('#dt-led-5g-bar');
-			if (ledNr) ledNr.setAttribute('fill', online ? '#10b981' : '#f59e0b');
-			if (ledBar) ledBar.setAttribute('opacity', online ? '0.85' : '0.18');
-
-			var led2g = modelHost.querySelector('#dt-led-2g');
-			var led5g = modelHost.querySelector('#dt-led-5g');
-			if (led2g) led2g.setAttribute('fill', has2g ? '#f59e0b' : '#475569');
-			if (led5g) led5g.setAttribute('fill', has5g ? '#38bdf8' : '#475569');
-
-			ports.forEach(function(p) {
-				var pLed = modelHost.querySelector('#dt-port-' + p.dev + '-led');
-				if (pLed) pLed.setAttribute('fill', p.up ? '#10b981' : '#475569');
-				var pHalo = modelHost.querySelector('#dt-port-' + p.dev + '-halo');
-				if (pHalo) pHalo.classList.toggle('is-off', !p.up);
-			});
-
-			/* Left HUD: 5G or WAN Uplink */
-			if (hasModem) {
-				uplinkKickerText.textContent = '5G 蜂窝上行';
-				barsWrap.style.display = '';
-				carrierEl.textContent = (fm.operator || 'FM350-GL') + (fm.rat ? (' · ' + fm.rat) : '');
-				carrierSubEl.textContent = [ fm.band ? ('频段 ' + fm.band) : '', fm.bandwidth || '', fm.apn ? ('APN ' + fm.apn) : '' ].filter(Boolean).join(' · ') || '等待模组上报';
-				var lvl = Number(fm.overall_level || 0);
-				uplinkScoreEl.className = 'dt-hud-accent ' + (lvl >= 4 ? '' : (lvl >= 2 ? 'is-warn' : 'is-err'));
-				uplinkScoreEl.textContent = fm.overall_grade ? (fm.overall_grade + (fm.overall != null ? (' · ' + Number(fm.overall).toFixed(0) + '分') : '')) : (online ? '已连接' : '离线');
-				barsWrap.className = 'dt-sig-bars' + (lvl >= 4 ? '' : (lvl >= 2 ? ' is-warn' : ' is-err'));
-				for (var i = 0; i < 5; i++)
-					bars[i].classList.toggle('is-on', i < lvl);
-
-				rfK1.textContent = 'RSRP'; rfK2.textContent = 'SINR'; rfK3.textContent = 'RSRQ';
-				rfV1.textContent = fm.rsrp != null ? (fm.rsrp + ' dBm') : '—';
-				rfV2.textContent = fm.sinr != null ? (Number(fm.sinr).toFixed(1) + ' dB') : '—';
-				rfV3.textContent = fm.rsrq != null ? (Number(fm.rsrq).toFixed(1) + ' dB') : '—';
-
-				uplinkMeta.innerHTML = '';
-				if (fm.ipv4) uplinkMeta.appendChild(E('span', {}, [ 'IP ', E('strong', {}, fm.ipv4) ]));
-				if (fm.usb_speed) uplinkMeta.appendChild(E('span', {}, [ 'USB3 ', E('strong', {}, fm.usb_speed + 'M' + (fm.usb_lpm === '0' ? ' U0' : '')) ]));
-			} else {
-				uplinkKickerText.textContent = 'WAN 广域网上行';
-				barsWrap.style.display = 'none';
-				carrierEl.textContent = wan.ipv4 || '未获取 IPv4';
-				carrierSubEl.textContent = [ '接口 ' + (wan.iface || '—'), wan.proto ? String(wan.proto).toUpperCase() : '' ].filter(Boolean).join(' · ');
-				uplinkScoreEl.className = 'dt-hud-accent ' + (online ? '' : 'is-warn');
-				uplinkScoreEl.textContent = online ? '已连接' : '未连接';
-				rfK1.textContent = '物理接口'; rfK2.textContent = '默认网关'; rfK3.textContent = '协议';
-				rfV1.textContent = wan.iface || '—';
-				rfV2.textContent = wan.gateway || '—';
-				rfV3.textContent = wan.proto ? String(wan.proto).toUpperCase() : 'DHCP';
-				uplinkMeta.innerHTML = '';
-			}
-
-			/* Left HUD: Physical Ports */
-			portList.innerHTML = '';
-			if (hasModem) {
-				portList.appendChild(E('div', { 'class': 'dt-port-row' }, [
-					E('span', { 'class': 'dt-port-name' }, [ E('span', { 'class': 'dt-port-dot' + (online ? ' is-up' : '') }), 'M.2 5G (' + (fm.iface || 'eth2') + ')' ]),
-					E('span', { 'class': 'dt-port-val' + (online ? ' is-up' : '') }, online ? ((fm.usb_speed ? fm.usb_speed + 'M' : 'UP')) : '待机')
-				]));
-			}
-			ports.forEach(function(p) {
-				var spdText = p.up ? (p.speed >= 1000 ? ((p.speed / 1000).toFixed(p.speed % 1000 ? 1 : 0) + 'G') : (p.speed > 0 ? p.speed + 'M' : 'UP')) : '未插线';
-				portList.appendChild(E('div', { 'class': 'dt-port-row' }, [
-					E('span', { 'class': 'dt-port-name' }, [ E('span', { 'class': 'dt-port-dot' + (p.up ? ' is-up' : '') }), p.label + ' (' + p.dev + ')' ]),
-					E('span', { 'class': 'dt-port-val' + (p.up ? ' is-up' : '') }, spdText)
-				]));
-			});
-			if (!hasModem && !ports.length) {
-				portList.appendChild(E('div', { 'class': 'dt-port-row' }, [
-					E('span', { 'class': 'dt-port-name' }, '未检测到以太网物理口'),
-					E('span', { 'class': 'dt-port-val' }, '—')
-				]));
-			}
-
-			/* Right HUD: Thermal & Fan */
-			if (th.has_fan || th.fan_pct != null) {
-				fanStateEl.textContent = (th.fan_mode_cn || '智能') + ' · ' + (th.fan_pct != null ? th.fan_pct + '%' : '—') + (th.fan_pwm != null ? (' (PWM ' + th.fan_pwm + ')') : '');
-			} else {
-				fanStateEl.textContent = '被动散热';
-			}
-			thermalGrid.innerHTML = '';
-			var tItems = [];
-			function tempClass(deg) {
-				var v = Number(deg);
-				if (v >= 72) return ' is-hot';
-				if (v >= 62) return ' is-warm';
-				if (v < 48) return ' is-cool';
-				return '';
-			}
-			if (hasModem && fm.modem_c != null) tItems.push([ '5G 模组', Number(fm.modem_c).toFixed(1) + '°C', tempClass(fm.modem_c) ]);
-			if (th.cpu_c != null) tItems.push([ 'SoC 核心', Number(th.cpu_c).toFixed(1) + '°C', tempClass(th.cpu_c) ]);
-			if (th.wifi_c != null) tItems.push([ '无线 PHY', Number(th.wifi_c).toFixed(1) + '°C', tempClass(th.wifi_c) ]);
-			if (th.phy_c != null) tItems.push([ '网口 PHY', Number(th.phy_c).toFixed(1) + '°C', tempClass(th.phy_c) ]);
-			if (th.nvme_c != null) tItems.push([ 'NVMe 存储', Number(th.nvme_c).toFixed(1) + '°C', tempClass(th.nvme_c) ]);
-			if (tItems.length % 2 === 1 && th.fan_pct != null) tItems.push([ '风扇占空', th.fan_pct + '%', '' ]);
-			if (!tItems.length) tItems.push([ '温度传感', '正常', ' is-cool' ]);
-			tItems.forEach(function(it) {
-				thermalGrid.appendChild(E('div', { 'class': 'dt-thermal-item' + (it[2] || '') }, [
-					E('span', {}, it[0]),
-					E('strong', {}, it[1])
-				]));
-			});
-
-			/* Right HUD: Wireless & LAN */
-			var radios = wf.radios || [];
-			wifiCountEl.textContent = (wf.stations || 0) + ' 无线 · ' + (d.clients_count || 0) + ' 租约';
-			wifiList.innerHTML = '';
-			if (radios.length) {
-				radios.forEach(function(r) {
-					var is5 = r.band === '5 GHz' || r.band === '6 GHz';
-					wifiList.appendChild(E('div', { 'class': 'dt-wifi-row' }, [
-						E('span', { 'class': 'dt-wifi-ssid' }, [
-							E('span', { 'class': 'dt-led-pip ' + (is5 ? 'is-5g' : 'is-2g') }),
-							r.ssid || 'Wi-Fi'
-						]),
-						E('span', { 'class': 'dt-wifi-band' }, r.band || 'Wi-Fi')
-					]));
+		var drawer = zdrawer.createDrawer(root, {
+			onSaveAlias: function(payload) {
+				return callSetAlias(payload.mac, payload.name, payload.icon, payload.ignore_signal_warn).then(function(res) {
+					if (!res || !res.ok)
+						return Promise.reject(new Error((res && res.error) || 'save_failed'));
+					return callSummary().then(function(fresh) {
+						if (fresh && fresh.system) applyData(fresh);
+					});
 				});
-			} else {
-				wifiList.appendChild(E('div', { 'class': 'dt-wifi-row' }, [
-					E('span', { 'class': 'dt-wifi-ssid' }, '仅限有线局域网'),
-					E('span', { 'class': 'dt-wifi-band' }, 'LAN')
-				]));
+			}
+		});
+
+		var clientTable = zclients.createClientTable(root.querySelector('[data-zd="clients-host"]'), {
+			onSelectClient: function(mac) {
+				if (latestData && latestDerived) {
+					drawer.open('client', mac, latestData, latestDerived, { unit: prefs.unit, imgUrl: imgUrl });
+				}
+			}
+		});
+
+		function syncControlStates() {
+			var unitBtns = root.querySelectorAll('[data-act="unit"]');
+			for (var i = 0; i < unitBtns.length; i++)
+				unitBtns[i].classList.toggle('is-active', unitBtns[i].getAttribute('data-val') === prefs.unit);
+
+			var csBtns = root.querySelectorAll('[data-act="chart-style"]');
+			for (var j = 0; j < csBtns.length; j++)
+				csBtns[j].classList.toggle('is-active', csBtns[j].getAttribute('data-val') === prefs.chart_style);
+
+			var lpBtn = root.querySelector('[data-act="low-power"]');
+			if (lpBtn) lpBtn.classList.toggle('is-active', prefs.low_power);
+
+			var cpBtn = root.querySelector('[data-act="compact-topo"]');
+			if (cpBtn) cpBtn.classList.toggle('is-active', prefs.compact_topo);
+
+			root.classList.toggle('is-lowpower', prefs.low_power);
+		}
+
+		function persistPrefs() {
+			saveLocalPrefs(prefs);
+			callSavePrefs(prefs.unit, prefs.compact_topo, prefs.low_power, prefs.chart_style).catch(function() {});
+		}
+
+		function renderKpiStrip(data, derived) {
+			var strip = root.querySelector('[data-zd="kpi-strip"]');
+			if (!strip) return;
+			var health = derived.health;
+			var sys = data.system || {};
+			var mem = sys.mem || {};
+			var disk = sys.disk || {};
+			var th = data.thermal || {};
+			var fm = data.fm350 || {};
+			var wn = data.wan || {};
+			var up = data.uplink || wn;
+			var sv = data.services || {};
+			var radios = (data.wifi && data.wifi.radios) || [];
+			var caps = data.capabilities || {};
+
+			var html = '';
+			for (var i = 0; i < health.cards.length; i++) {
+				var c = health.cards[i];
+				var primary = '--', secondary = '', bottomViz = '';
+
+				if (c.id === 'uplink') {
+					var upOnline = (up.primary === 'fm350') ? !!fm.active : !!wn.up;
+					primary = upOnline ? ('↓ ' + zfmt.fmtRate(derived.uplinkRate.rx, prefs.unit)) : '链路断开';
+					var linkDetail = up.primary === 'fm350'
+						? ([ fm.band, fm.rsrp != null ? (fm.rsrp + ' dBm') : '' ].filter(Boolean).join(' · ') || '5G 蜂窝')
+						: ((wn.iface || 'wan').toUpperCase() + (wn.proto ? ' · ' + wn.proto.toUpperCase() : ''));
+					secondary = '↑ ' + zfmt.fmtRate(derived.uplinkRate.tx, prefs.unit) + ' · ' + linkDetail;
+					bottomViz = zcharts.renderKpiSparkline(derived.uplinkHist.rx, c.state === 'ok' ? 'var(--zd-dl)' : 'var(--zd-warn)');
+				} else if (c.id === 'cpu') {
+					primary = derived.cpuPct + '%';
+					secondary = '负载 ' + ((sys.load && sys.load[0]) || '0.00') + ' · ' + ((sys.cpu && sys.cpu.cores) || 1) + ' 核';
+					bottomViz = zcharts.renderKpiSparkline(derived.cpuHist, 'var(--zd-ul)', 100);
+				} else if (c.id === 'mem') {
+					var availPct = Math.max(0, 100 - Number(mem.used_pct || 0));
+					primary = availPct + '% 可用';
+					secondary = zfmt.fmtBytes((mem.avail_kb || 0) * 1024) + ' / ' + zfmt.fmtBytes((mem.total_kb || 0) * 1024);
+					var tot = Math.max(1, Number(mem.total_kb || 1));
+					var usedP = Math.min(100, Math.round(((mem.used_kb || 0) / tot) * 100));
+					var cacheP = Math.min(100 - usedP, Math.round((((mem.cached_kb || 0) + (mem.buffers_kb || 0)) / tot) * 100));
+					bottomViz = '<div class="zd-kpi-bar"><i class="is-accent" style="width:' + usedP + '%"></i><i class="is-soft" style="width:' + cacheP + '%"></i></div>';
+				} else if (c.id === 'thermal') {
+					var hot = derived.hotZone;
+					primary = hot ? (hot.c.toFixed(1) + ' °C') : (th.fan_pct != null ? ('风扇 ' + th.fan_pct + '%') : '--');
+					secondary = [
+						hot ? hot.label : '',
+						th.has_fan && th.fan_pct != null ? ('PWM ' + th.fan_pct + '% · ' + (th.fan_mode_cn || '智能')) : ''
+					].filter(Boolean).join(' · ') || '温度正常';
+					var tPct = hot ? Math.min(100, Math.max(8, Math.round((hot.c / 95) * 100))) : 20;
+					var tCls = c.state === 'bad' ? 'is-bad' : (c.state === 'warn' ? 'is-warn' : 'is-cyan');
+					bottomViz = '<div class="zd-kpi-bar"><i class="' + tCls + '" style="width:' + tPct + '%"></i></div>';
+				} else if (c.id === 'wifi') {
+					var upR = radios.filter(function(r) { return r.up; }).length;
+					var ssidTot = 0;
+					for (var r = 0; r < radios.length; r++) ssidTot += (radios[r].ifaces || []).length;
+					primary = upR + ' 射频在线';
+					secondary = ssidTot + ' 个 SSID · ' + (data.wifi && data.wifi.stations || 0) + ' 台无线终端';
+					bottomViz = '<div class="zd-kpi-bar"><i class="is-ok" style="width:' + (radios.length ? Math.round((upR / radios.length) * 100) : 0) + '%"></i></div>';
+				} else if (c.id === 'signal') {
+					if (c.weakCount > 0) {
+						primary = c.weakCount + ' 台信号弱';
+						secondary = c.weakest ? (c.weakest._id.name + ' · ' + c.weakest.signal_dbm + ' dBm') : '点击筛选弱信号设备';
+					} else if (c.weakest) {
+						primary = c.weakest.signal_dbm + ' dBm';
+						secondary = '最弱终端 (共 ' + c.wifiCount + ' 台无线)';
+					} else {
+						primary = '全部优良';
+						secondary = c.wifiCount ? (c.wifiCount + ' 台无线终端') : '当前无无线终端';
+					}
+					var b = c.buckets || { ok: 0, good: 0, fair: 0, weak: 0 };
+					var sum = Math.max(1, b.ok + b.good + b.fair + b.weak);
+					bottomViz = '<div class="zd-kpi-bar">' +
+						'<i class="is-ok" style="width:' + ((b.ok + b.good) / sum * 100).toFixed(1) + '%"></i>' +
+						'<i class="is-warn" style="width:' + (b.fair / sum * 100).toFixed(1) + '%"></i>' +
+						'<i class="is-bad" style="width:' + (b.weak / sum * 100).toFixed(1) + '%"></i>' +
+						'</div>';
+				} else if (c.id === 'storage') {
+					primary = (disk.used_pct || 0) + '% 已用';
+					secondary = zfmt.fmtBytes((disk.avail_kb || 0) * 1024) + ' 可用 · ' + (caps.turboacc ? zfmt.fmtFastpath(sv) : (disk.mount || '/'));
+					var dCls = c.state === 'bad' ? 'is-bad' : (c.state === 'warn' ? 'is-warn' : 'is-ok');
+					bottomViz = '<div class="zd-kpi-bar"><i class="' + dCls + '" style="width:' + Math.min(100, Number(disk.used_pct || 0)) + '%"></i></div>';
+				}
+
+				html += '' +
+					'<button type="button" class="zd-kpi-card is-' + c.state + '" data-kpi-idx="' + i + '">' +
+					'<div class="zd-kpi-top">' +
+					'<span class="zd-kpi-lbl">' + zfmt.escHtml(c.title) + '</span>' +
+					'<span class="zd-kpi-ico">' + kpiIconSvg(c.kind) + '</span>' +
+					'</div>' +
+					'<div class="zd-kpi-val">' + zfmt.escHtml(primary) + '</div>' +
+					'<div class="zd-kpi-sub">' + zfmt.escHtml(secondary) + '</div>' +
+					'<div class="zd-kpi-foot">' + bottomViz + '</div>' +
+					'</button>';
+			}
+			strip.innerHTML = html;
+
+			var kpiBtns = strip.querySelectorAll('[data-kpi-idx]');
+			for (var k = 0; k < kpiBtns.length; k++) {
+				kpiBtns[k].addEventListener('click', function() {
+					var idx = Number(this.getAttribute('data-kpi-idx'));
+					var card = health.cards[idx];
+					if (!card || !card.action) return;
+					if (card.action.type === 'drawer') {
+						drawer.open(card.action.kind, '', latestData, latestDerived, { unit: prefs.unit, imgUrl: imgUrl });
+					} else if (card.action.type === 'filter') {
+						clientTable.setFilter(card.action.filter, '');
+						var clHost = root.querySelector('[data-zd="clients-host"]');
+						if (clHost) clHost.scrollIntoView({ behavior: 'smooth', block: 'start' });
+					} else if (card.action.type === 'scroll') {
+						var clHost2 = root.querySelector('[data-zd="clients-host"]');
+						if (clHost2) clHost2.scrollIntoView({ behavior: 'smooth', block: 'start' });
+					} else if (card.action.type === 'link' && card.action.path) {
+						window.location.href = L.url(card.action.path);
+					}
+				});
+			}
+		}
+
+		function renderMidRight(data, derived) {
+			var host = root.querySelector('[data-zd="mid-right"]');
+			if (!host) return;
+			var caps = data.capabilities || {};
+			var fm = data.fm350 || {};
+			var th = data.thermal || {};
+			var sv = data.services || {};
+			var radios = (data.wifi && data.wifi.radios) || [];
+			var clients = derived.clients || [];
+
+			var html = '';
+
+			// 1. Rich Wi-Fi Radio Spectrum Cards (up to 2 side-by-side)
+			if (radios.length > 0) {
+				html += '<div class="zd-radio-grid">';
+				for (var i = 0; i < radios.length; i++) {
+					var r = radios[i];
+					var rRate = derived.radioRate[r.device] || { rx: 0, tx: 0 };
+					var rHist = derived.radioHist[r.device] || { rx: [], tx: [] };
+					var onRadio = clients.filter(function(c) { return c.type === 'wifi' && c.radio === r.device; });
+					var insight = zmodel.computeRadioInsight(r, clients, rRate.rx, derived.totalWifiDown);
+					var bandTone = r.band_key === '5g' ? '5g' : (r.band_key === '6g' ? '6g' : '2g');
+					var accentVar = r.band_key === '5g' ? 'var(--zd-accent-2)' : (r.band_key === '6g' ? 'var(--zd-ul)' : 'var(--zd-accent)');
+
+					// Collect up to 5 device icons on this radio
+					var devIcons = '';
+					for (var d = 0; d < Math.min(5, onRadio.length); d++) {
+						devIcons += '<span class="zd-rcard-devico" title="' + zfmt.escHtml(onRadio[d]._id.name) + '">' + zfmt.deviceIconSvg(onRadio[d]._icon) + '</span>';
+					}
+					if (onRadio.length > 5)
+						devIcons += '<span class="zd-rcard-devmore">+' + (onRadio.length - 5) + '</span>';
+
+					html += '' +
+						'<article class="zd-panel zd-radio-card is-' + bandTone + '">' +
+						'<div class="zd-rcard-head" data-inspect="radio" data-inspect-id="' + zfmt.escHtml(r.device) + '">' +
+						'<div class="zd-rcard-tags">' +
+						'<span class="zd-band-pill zd-band-' + bandTone + '">' + zfmt.escHtml(r.band) + '</span>' +
+						'<span class="zd-rcard-gen">' + zfmt.escHtml(r.generation || 'Wi-Fi') + '</span>' +
+						'</div>' +
+						'<span class="zd-rcard-st ' + (r.up ? 'is-up' : 'is-down') + '"><i></i>' + (r.disabled ? '已关闭' : (r.up ? '运行中' : '离线')) + ' ›</span>' +
+						'</div>' +
+						'<div class="zd-rcard-ch">' +
+						'<strong>' + (r.channel ? ('Ch ' + r.channel) : '自动') + '</strong>' +
+						'<span>' + r.width_mhz + ' MHz</span>' +
+						'</div>' +
+						zcharts.renderSpectrumBar(r) +
+						'<div class="zd-rcard-metrics">' +
+						'<div><label>在线终端</label><b>' + onRadio.length + '</b></div>' +
+						'<div><label>发射功率</label><b>' + (r.txpower_dbm != null ? (r.txpower_dbm + ' dBm') : '--') + '</b></div>' +
+						'<div><label>底噪</label><b>' + (r.noise_dbm != null ? (r.noise_dbm + ' dBm') : '--') + '</b></div>' +
+						'</div>' +
+						'<div class="zd-rcard-spark">' +
+						'<div class="zd-rcard-rates"><span>↓ ' + zfmt.escHtml(zfmt.fmtRate(rRate.rx, prefs.unit)) + '</span><span>↑ ' + zfmt.escHtml(zfmt.fmtRate(rRate.tx, prefs.unit)) + '</span></div>' +
+						zcharts.renderMiniRateSparkline(rHist.rx, rHist.tx, prefs.unit, accentVar) +
+						'</div>' +
+						'<div class="zd-insight is-' + insight.tone + '"><span class="zd-insight-i">i</span><span>' + zfmt.escHtml(insight.text) + '</span></div>' +
+						'<div class="zd-rcard-foot">' +
+						'<div class="zd-rcard-devs">' + (devIcons || '<span class="zd-muted-tiny">暂无设备</span>') + '</div>' +
+						'<a class="zd-foot-link" href="' + L.url('admin/network/wireless') + '">射频设置 ›</a>' +
+						'</div>' +
+						'</article>';
+				}
+				html += '</div>';
 			}
 
-			/* Tier 2: Oscilloscope Ribbon */
-			var nowTs = Number(d.ts || (Date.now() / 1000));
-			if (prevNet && nowTs > prevNet.ts) {
-				var dt = Math.max(1, nowTs - prevNet.ts);
-				var rxBps = Math.max(0, ((netDev.rx_bytes || 0) - prevNet.rx) / dt);
-				var txBps = Math.max(0, ((netDev.tx_bytes || 0) - prevNet.tx) / dt);
-				rxRateEl.textContent = fmtRate(rxBps);
-				txRateEl.textContent = fmtRate(txBps);
-				rxHist.push(rxBps);
-				txHist.push(txBps);
-				if (rxHist.length > 36) { rxHist.shift(); txHist.shift(); }
-			}
-			prevNet = { ts: nowTs, rx: netDev.rx_bytes || 0, tx: netDev.tx_bytes || 0 };
-			rxSumEl.textContent = '累计 ' + fmtBytes(netDev.rx_bytes);
-			txSumEl.textContent = '累计 ' + fmtBytes(netDev.tx_bytes);
-			renderScope(scopeWrap, rxHist, txHist);
+			// 2. ZWRT 5G NR + Ecosystem Bento Strip
+			html += '<div class="zd-eco-grid ' + (caps.modem ? 'has-modem' : 'no-modem') + '">';
 
-			railLeft.innerHTML = '';
-			if (caps.openbox) {
-				railLeft.appendChild(E('span', { 'class': 'dt-rail-item' }, [
-					E('span', { 'class': 'dt-rail-dot' + (sv.openbox ? ' is-ok' : '') }),
-					'Open-Box ' + (sv.openbox ? (sv.openbox_tun ? 'TUN 运行中' : '面板运行中') : '未启动')
-				]));
+			if (caps.modem) {
+				var rsrpPct = fm.rsrp != null ? Math.max(6, Math.min(100, Math.round(((Number(fm.rsrp) + 125) / 55) * 100))) : 0;
+				var sinrPct = fm.sinr != null ? Math.max(6, Math.min(100, Math.round(((Number(fm.sinr) + 5) / 35) * 100))) : 0;
+				var rsrqPct = fm.rsrq != null ? Math.max(6, Math.min(100, Math.round(((Number(fm.rsrq) + 20) / 17) * 100))) : 0;
+				html += '' +
+					'<article class="zd-panel zd-5g-card">' +
+					'<div class="zd-card-head">' +
+					'<div class="zd-card-title-grp">' +
+					'<span class="zd-band-pill zd-band-5g">' + zfmt.escHtml(fm.rat || '5G NR') + '</span>' +
+					'<h3>' + zfmt.escHtml(fm.operator || 'FM350-GL 蜂窝') + '</h3>' +
+					'</div>' +
+					'<button type="button" class="zd-link-btn" data-inspect="uplink_5g">详情 ›</button>' +
+					'</div>' +
+					'<div class="zd-5g-band">' +
+					'<span>' + zfmt.escHtml([ fm.band || '频段待测', fm.bandwidth, fm.overall_grade ].filter(Boolean).join(' · ')) + '</span>' +
+					'<span class="zd-5g-temp">' + (fm.modem_c != null ? (Number(fm.modem_c).toFixed(1) + ' °C') : '') + '</span>' +
+					'</div>' +
+					'<div class="zd-rf-meters">' +
+					'<div class="zd-rf-m"><div><span>RSRP</span><b>' + (fm.rsrp != null ? fm.rsrp + ' dBm' : '--') + '</b></div><div class="zd-rf-bar"><i style="width:' + rsrpPct + '%"></i></div></div>' +
+					'<div class="zd-rf-m"><div><span>SINR</span><b>' + (fm.sinr != null ? fm.sinr + ' dB' : '--') + '</b></div><div class="zd-rf-bar is-ok"><i style="width:' + sinrPct + '%"></i></div></div>' +
+					'<div class="zd-rf-m"><div><span>RSRQ</span><b>' + (fm.rsrq != null ? fm.rsrq + ' dB' : '--') + '</b></div><div class="zd-rf-bar is-ul"><i style="width:' + rsrqPct + '%"></i></div></div>' +
+					'</div>' +
+					'<div class="zd-rcard-foot">' +
+					'<span class="zd-muted-tiny">USB ' + zfmt.escHtml(fm.usb_speed ? (fm.usb_speed + 'M') : '--') + (fm.ipv4 ? (' · ' + fm.ipv4) : '') + '</span>' +
+					'<a class="zd-foot-link" href="' + L.url('admin/network/fm350') + '">5G 设置 ›</a>' +
+					'</div>' +
+					'</article>';
+			}
+
+			// ZWRT Ecosystem & Acceleration Quick-Glance Card
+			var ecoRows = [];
+			if (caps.turboacc) {
+				var fpOn = sv.fastpath && sv.fastpath !== 'disabled';
+				ecoRows.push({
+					label: 'TurboACC 加速',
+					val: zfmt.fmtFastpath(sv) + ' · ' + String(sv.tcpcca || 'cubic').toUpperCase(),
+					tone: fpOn ? 'ok' : 'muted',
+					href: L.url(caps.turboacc_path)
+				});
+			}
+			if (caps.fan) {
+				ecoRows.push({
+					label: '温控风扇',
+					val: (th.fan_pct != null ? ('PWM ' + th.fan_pct + '%') : '--') + ' · ' + (th.fan_mode_cn || '智能') + (th.fan_rpm != null ? (' · ' + th.fan_rpm + ' RPM') : ''),
+					tone: th.fan_daemon ? 'ok' : 'warn',
+					href: L.url(caps.fan_path)
+				});
 			}
 			if (caps.openclash) {
-				railLeft.appendChild(E('span', { 'class': 'dt-rail-item' }, [
-					E('span', { 'class': 'dt-rail-dot' + (sv.openclash ? ' is-ok' : '') }),
-					'OpenClash ' + (sv.openclash ? '运行中' : '未启动')
-				]));
+				ecoRows.push({
+					label: 'OpenClash 内核',
+					val: sv.openclash ? '运行中' : '未运行',
+					tone: sv.openclash ? 'ok' : 'muted',
+					href: L.url('admin/services/openclash')
+				});
 			}
-			if (caps.turboacc) {
-				railLeft.appendChild(E('span', { 'class': 'dt-rail-item' }, [
-					E('span', { 'class': 'dt-rail-dot is-brand' }),
-					'TurboACC ' + fmtFastpath(sv)
-				]));
+			if (caps.openbox) {
+				ecoRows.push({
+					label: 'Open-Box',
+					val: sv.openbox ? (sv.openbox_tun ? '运行中 · TUN' : '运行中') : '未运行',
+					tone: sv.openbox ? 'ok' : 'muted',
+					href: L.url('admin/services/openbox')
+				});
 			}
-			railLeft.appendChild(E('span', { 'class': 'dt-rail-item' }, [
-				E('span', { 'class': 'dt-rail-dot is-ok' }),
-				'TCP ' + String(sv.tcpcca || 'cubic').toUpperCase()
-			]));
-
-			railRight.innerHTML = '';
-			railRight.appendChild(E('span', { 'class': 'dt-rail-item' }, '接口 ' + (netDev.iface || 'WAN')));
-			railRight.appendChild(E('span', { 'class': 'dt-rail-item' }, '误码 ' + ((netDev.rx_errors || 0) + (netDev.tx_errors || 0))));
-
-			/* Tier 3: Donut Gauges, Active Clients & Spec Sheet */
-			var cpuPct = 0;
-			if (prevCpu && sys.cpu && sys.cpu.total > prevCpu.total) {
-				var dtCpu = sys.cpu.total - prevCpu.total;
-				var diCpu = sys.cpu.idle - prevCpu.idle;
-				cpuPct = Math.max(0, Math.min(100, Math.round(((dtCpu - diCpu) * 100) / dtCpu)));
-			}
-			prevCpu = sys.cpu || prevCpu;
-			cpuGauge.set(cpuPct, '负载 ' + (sys.load ? sys.load[0] : '0.00'), 85);
-
-			var mem = sys.mem || {};
-			memGauge.set(mem.used_pct || 0, '可用 ' + Math.round((mem.avail_kb || 0) / 1024) + ' MB', 88);
-
-			var disk = sys.disk || {};
-			diskGauge.set(disk.used_pct || 0, '剩 ' + (Number(disk.avail_kb || 0) / 1048576).toFixed(1) + ' GB', 90);
-
-			var clients = d.clients || [];
-			clientsBadge.textContent = (d.clients_count || clients.length) + ' 台';
-			clientsBox.innerHTML = '';
-			if (!clients.length) {
-				clientsBox.appendChild(E('div', { 'style': 'font-size:12px;color:var(--text-muted);padding:16px 0;text-align:center' }, '暂无 DHCP 活跃租约'));
-			} else {
-				clients.forEach(function(c) {
-					clientsBox.appendChild(E('div', { 'class': 'dt-client-row', 'title': c.mac }, [
-						E('span', { 'class': 'dt-client-left' }, [
-							E('span', { 'class': 'dt-port-dot is-up' }),
-							E('span', { 'class': 'dt-client-name' }, c.name || c.ip)
-						]),
-						E('span', { 'class': 'dt-client-ip' }, c.ip)
-					]));
+			if (caps.ota) {
+				ecoRows.push({
+					label: '在线 OTA 升级',
+					val: '检查与一键升级',
+					tone: 'info',
+					href: L.url(caps.ota_path)
 				});
 			}
 
-			archBadge.textContent = sys.arch || 'ZWRT';
-			var shortTag = (sys.build_tag || '—').replace(/^[A-Z0-9_]+-(?=(?:immortalwrt|openwrt|zwrt)-)/i, '');
-			specsBox.innerHTML = '';
-			[
-				[ '设备型号', sys.model || 'ZWRT' ],
-				[ '内核版本', sys.kernel || '—' ],
-				[ '固件版本', shortTag ],
-				[ '系统负载', (sys.load || []).join(' / ') ],
-				[ '存储挂载', disk.mount || '/overlay' ]
-			].forEach(function(pair) {
-				specsBox.appendChild(E('div', { 'class': 'dt-spec-row' }, [
-					E('span', { 'class': 'dt-spec-k' }, pair[0]),
-					E('span', { 'class': 'dt-spec-v' }, pair[1])
-				]));
+			var ecoHtml = '';
+			for (var e = 0; e < ecoRows.length; e++) {
+				var er = ecoRows[e];
+				ecoHtml += '<a class="zd-eco-row" href="' + er.href + '">' +
+					'<span class="zd-eco-k"><i class="zd-edot is-' + er.tone + '"></i>' + zfmt.escHtml(er.label) + '</span>' +
+					'<span class="zd-eco-v">' + zfmt.escHtml(er.val) + ' ›</span>' +
+					'</a>';
+			}
+
+			html += '' +
+				'<article class="zd-panel zd-eco-card">' +
+				'<div class="zd-card-head">' +
+				'<div class="zd-card-title-grp"><h3>ZWRT 生态与服务</h3></div>' +
+				'<button type="button" class="zd-link-btn" data-inspect="device">硬件明细 ›</button>' +
+				'</div>' +
+				'<div class="zd-eco-list">' + (ecoHtml || '<div class="zd-muted-note">核心系统运行中</div>') + '</div>' +
+				'</article>';
+
+			html += '</div>'; // end eco-grid
+			host.innerHTML = html;
+
+			var inspBtns = host.querySelectorAll('[data-inspect]');
+			for (var b = 0; b < inspBtns.length; b++) {
+				inspBtns[b].addEventListener('click', function() {
+					var kind = this.getAttribute('data-inspect');
+					var id = this.getAttribute('data-inspect-id') || '';
+					drawer.open(kind, id, latestData, latestDerived, { unit: prefs.unit, imgUrl: imgUrl });
+				});
+			}
+		}
+
+		function renderCharts(data, derived) {
+			var lanesHost = root.querySelector('[data-zd="lanes-host"]');
+			if (!lanesHost) return;
+			var up = data.uplink || data.wan || {};
+			var radios = (data.wifi && data.wifi.radios) || [];
+			var lanes = [
+				{
+					title: (up.label || '主上行') + ' (' + (up.iface || 'wan') + ')',
+					curRx: derived.uplinkRate.rx,
+					curTx: derived.uplinkRate.tx,
+					peakRx: derived.uplinkHist.peakRx,
+					peakTx: derived.uplinkHist.peakTx,
+					rx: derived.uplinkHist.rx,
+					tx: derived.uplinkHist.tx
+				}
+			];
+
+			if (radios.length > 0) {
+				for (var i = 0; i < radios.length; i++) {
+					var r = radios[i];
+					var rr = derived.radioRate[r.device] || { rx: 0, tx: 0 };
+					var rh = derived.radioHist[r.device] || { rx: [], tx: [], peakRx: 0, peakTx: 0 };
+					lanes.push({
+						title: r.band + ' 无线射频',
+						curRx: rr.rx,
+						curTx: rr.tx,
+						peakRx: rh.peakRx,
+						peakTx: rh.peakTx,
+						rx: rh.rx,
+						tx: rh.tx
+					});
+				}
+			} else {
+				var activeLan = (data.ports || []).filter(function(p) { return p.role !== 'wan' && p.up; }).slice(0, 2);
+				for (var p = 0; p < activeLan.length; p++) {
+					var pt = activeLan[p];
+					var pr = derived.portRate[pt.dev] || { rx: 0, tx: 0 };
+					var ph = derived.portHist[pt.dev] || { rx: [], tx: [], peakRx: 0, peakTx: 0 };
+					lanes.push({
+						title: pt.label + ' (' + pt.dev + ')',
+						curRx: pr.rx,
+						curTx: pr.tx,
+						peakRx: ph.peakRx,
+						peakTx: ph.peakTx,
+						rx: ph.rx,
+						tx: ph.tx
+					});
+				}
+			}
+
+			zcharts.renderThroughputLanes(lanesHost, lanes, derived.tsHist, {
+				unit: prefs.unit,
+				chartStyle: prefs.chart_style
 			});
 		}
 
-		update(initial);
+		function bindTopologyClicks() {
+			var host = root.querySelector('[data-zd="topo-host"]');
+			if (!host) return;
+			var nodes = host.querySelectorAll('.zd-node');
+			for (var i = 0; i < nodes.length; i++) {
+				nodes[i].addEventListener('click', function() {
+					var insp = this.getAttribute('data-inspect');
+					var inspId = this.getAttribute('data-inspect-id') || '';
+					var filterKind = this.getAttribute('data-filter');
+					var filterSsid = this.getAttribute('data-filter-ssid');
+					if (insp) {
+						drawer.open(insp, inspId, latestData, latestDerived, { unit: prefs.unit, imgUrl: imgUrl });
+					} else if (filterSsid) {
+						clientTable.setFilter('wifi', filterSsid);
+						var cl = root.querySelector('[data-zd="clients-host"]');
+						if (cl) cl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+					} else if (filterKind) {
+						clientTable.setFilter(filterKind, '');
+						var cl2 = root.querySelector('[data-zd="clients-host"]');
+						if (cl2) cl2.scrollIntoView({ behavior: 'smooth', block: 'start' });
+					}
+				});
+			}
+		}
+
+		function renderAll(data, derived) {
+			if (!data || !derived) return;
+			var health = derived.health;
+
+			// Update Hero health banner + document title alert counter
+			var orb = root.querySelector('[data-zd="orb"]');
+			var hEl = root.querySelector('[data-zd="headline"]');
+			var sEl = root.querySelector('[data-zd="subtitle"]');
+			if (orb) orb.className = 'zd-orb is-' + health.tone;
+			if (hEl) hEl.textContent = health.headline;
+			if (sEl) sEl.textContent = health.subtitle;
+
+			var hostName = (data.system && data.system.hostname) || 'ZWRT';
+			document.title = health.attentionCount > 0
+				? ('(' + health.attentionCount + ') ZWRT 仪表盘 · ' + hostName)
+				: ('ZWRT 仪表盘 · ' + hostName);
+
+			var pill = root.querySelector('[data-zd="live-pill"]');
+			if (pill) {
+				pill.classList.remove('is-paused', 'is-err');
+				var sp = pill.querySelector('span');
+				if (sp) sp.textContent = prefs.low_power ? '节能刷新' : '实时刷新';
+			}
+
+			syncControlStates();
+			renderKpiStrip(data, derived);
+			ztopo.renderTopology(root.querySelector('[data-zd="topo-host"]'), data, derived, {
+				unit: prefs.unit,
+				compact: prefs.compact_topo,
+				lowPower: prefs.low_power,
+				imgUrl: imgUrl
+			});
+			bindTopologyClicks();
+			renderCharts(data, derived);
+			renderMidRight(data, derived);
+			clientTable.update(derived.clients, prefs.unit);
+			drawer.update(data, derived, { unit: prefs.unit, imgUrl: imgUrl });
+		}
+
+		function applyData(data) {
+			if (!data || !data.system) return;
+			latestData = data;
+			latestDerived = store.ingest(data);
+			renderAll(latestData, latestDerived);
+		}
+
+		// Wire top & section control buttons
+		var unitBtns = root.querySelectorAll('[data-act="unit"]');
+		for (var ub = 0; ub < unitBtns.length; ub++) {
+			unitBtns[ub].addEventListener('click', function() {
+				prefs.unit = this.getAttribute('data-val') === 'bytes' ? 'bytes' : 'bits';
+				persistPrefs();
+				renderAll(latestData, latestDerived);
+			});
+		}
+
+		var csBtns = root.querySelectorAll('[data-act="chart-style"]');
+		for (var cb = 0; cb < csBtns.length; cb++) {
+			csBtns[cb].addEventListener('click', function() {
+				prefs.chart_style = this.getAttribute('data-val') === 'bar' ? 'bar' : 'area';
+				persistPrefs();
+				if (latestData && latestDerived) {
+					syncControlStates();
+					renderCharts(latestData, latestDerived);
+				}
+			});
+		}
+
+		var lpBtn = root.querySelector('[data-act="low-power"]');
+		if (lpBtn) {
+			lpBtn.addEventListener('click', function() {
+				prefs.low_power = !prefs.low_power;
+				persistPrefs();
+				renderAll(latestData, latestDerived);
+			});
+		}
+
+		var cpBtn = root.querySelector('[data-act="compact-topo"]');
+		if (cpBtn) {
+			cpBtn.addEventListener('click', function() {
+				prefs.compact_topo = !prefs.compact_topo;
+				persistPrefs();
+				if (latestData && latestDerived) {
+					syncControlStates();
+					ztopo.renderTopology(root.querySelector('[data-zd="topo-host"]'), latestData, latestDerived, {
+						unit: prefs.unit,
+						compact: prefs.compact_topo,
+						lowPower: prefs.low_power,
+						imgUrl: imgUrl
+					});
+					bindTopologyClicks();
+				}
+			});
+		}
+
+		// Visibility-aware polling (pauses while tab is hidden, refreshes immediately on return)
+		document.addEventListener('visibilitychange', function() {
+			var pill = root.querySelector('[data-zd="live-pill"]');
+			if (document.visibilityState === 'hidden') {
+				if (pill) {
+					pill.classList.add('is-paused');
+					var sp = pill.querySelector('span');
+					if (sp) sp.textContent = '已暂停';
+				}
+			} else {
+				callSummary().then(function(fresh) {
+					if (fresh && fresh.system) applyData(fresh);
+				}).catch(function() {});
+			}
+		});
+
+		applyData(initial || {});
+
 		poll.add(function() {
-			return callSummary().then(update);
+			if (document.visibilityState === 'hidden')
+				return Promise.resolve();
+			pollTick++;
+			if (prefs.low_power && (pollTick % 2) === 1)
+				return Promise.resolve();
+			return callSummary().then(function(fresh) {
+				if (fresh && fresh.system) applyData(fresh);
+			}).catch(function() {
+				var pill = root.querySelector('[data-zd="live-pill"]');
+				if (pill) {
+					pill.classList.add('is-err');
+					var sp = pill.querySelector('span');
+					if (sp) sp.textContent = '重连中…';
+				}
+			});
 		}, 3);
 
-		return E('div', { 'class': 'dt-page' }, [ stage, ribbon, consoleBar ]);
+		return root;
 	},
 
 	handleSaveApply: null,

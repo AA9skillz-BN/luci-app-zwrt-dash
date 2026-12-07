@@ -1,4 +1,4 @@
-"""Automated regression tests for standalone AA9skillz-BN/luci-app-zwrt-dash."""
+"""Automated regression tests for standalone AA9skillz-BN/luci-app-zwrt-dash v2.0."""
 import json
 import os
 import re
@@ -10,22 +10,44 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 NODE = shutil.which("node")
+MAKE = shutil.which("make")
 UCODE = os.environ.get("UCODE_TEST_BIN") or shutil.which("ucode")
 UCODE_LIB = os.environ.get("UCODE_LIB_DIR")
+
+MODULE_FILES = (
+    "htdocs/luci-static/resources/zwrt_dash/fmt.js",
+    "htdocs/luci-static/resources/zwrt_dash/model.js",
+    "htdocs/luci-static/resources/zwrt_dash/charts.js",
+    "htdocs/luci-static/resources/zwrt_dash/topology.js",
+    "htdocs/luci-static/resources/zwrt_dash/clients.js",
+    "htdocs/luci-static/resources/zwrt_dash/drawer.js",
+    "htdocs/luci-static/resources/view/zwrt-dash/overview.js",
+)
 
 
 class ZwrtDashTests(unittest.TestCase):
     def test_package_layout_makefile_menu_acl_and_assets(self):
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         self.assertIn("PKG_NAME:=luci-app-zwrt-dash", makefile)
+        self.assertIn("PKG_VERSION:=2.0.0", makefile)
         self.assertIn("CONFLICTS:=luci-app-ap3000m-dash", makefile)
         self.assertIn("PKGARCH:=all", makefile)
+        self.assertNotIn("$$f", makefile, "Must not use shell $$var loops inside OpenWrt BuildPackage install")
+
         for token in (
             "overview.js",
             "overview.css",
             "ap3000m-model.png",
+            "fmt.js",
+            "model.js",
+            "charts.js",
+            "topology.js",
+            "clients.js",
+            "drawer.js",
             "luci-app-zwrt-dash.json",
             "zwrt-dash.uc",
+            "zwrt_dash",
+            "luci-app-zwrt-dash",
             "95-zwrt-dash",
         ):
             self.assertIn(token, makefile)
@@ -36,7 +58,8 @@ class ZwrtDashTests(unittest.TestCase):
         css = (ROOT / "htdocs/luci-static/resources/view/zwrt-dash/overview.css").read_text(encoding="utf-8")
         clean_css = re.sub(r"/\*[\s\S]*?\*/", "", css)
         self.assertEqual(clean_css.count("{"), clean_css.count("}"))
-        self.assertIn(':root[data-theme="dark"] .dt-page', css)
+        self.assertIn(':root[data-theme="dark"] .dt-page.zd-page', css)
+        self.assertIn("html.dark .dt-page.zd-page", css)
 
         menu = json.loads((ROOT / "root/usr/share/luci/menu.d/luci-app-zwrt-dash.json").read_text(encoding="utf-8"))
         self.assertEqual(menu["admin/status/dashboard"]["order"], 0)
@@ -45,44 +68,201 @@ class ZwrtDashTests(unittest.TestCase):
 
         acl = json.loads((ROOT / "root/usr/share/rpcd/acl.d/luci-app-zwrt-dash.json").read_text(encoding="utf-8"))
         ubus_read = acl["luci-app-zwrt-dash"]["read"]["ubus"]
+        ubus_write = acl["luci-app-zwrt-dash"]["write"]["ubus"]
         self.assertIn("summary", ubus_read["luci.zwrt_dash"])
         self.assertIn("summary", ubus_read["luci.ap3000m_dash"])
+        self.assertIn("set_alias", ubus_write["luci.zwrt_dash"])
+        self.assertIn("save_prefs", ubus_write["luci.zwrt_dash"])
 
         sh = subprocess.run(["sh", "-n", str(ROOT / "root/etc/uci-defaults/95-zwrt-dash")], capture_output=True, text=True)
         self.assertEqual(sh.returncode, 0, sh.stderr)
 
+    @unittest.skipUnless(MAKE, "GNU make required")
+    def test_makefile_openwrt_buildpackage_install_harness(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            inc = td / "include"
+            inc.mkdir()
+            stage = td / "stage"
+            stage.mkdir()
+            (td / "rules.mk").write_text(
+                "INSTALL_DIR:=install -d -m 0755\n"
+                "INSTALL_DATA:=install -m 0644\n"
+                "INSTALL_CONF:=install -m 0600\n"
+                "INSTALL_BIN:=install -m 0755\n",
+                encoding="utf-8",
+            )
+            (inc / "package.mk").write_text(
+                "define BuildPackage\n"
+                "test-install:\n"
+                "\t$(call Package/$(1)/install,$(STAGE_DIR))\n"
+                "endef\n",
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                [
+                    MAKE,
+                    "-C",
+                    str(ROOT),
+                    f"TOPDIR={td}",
+                    f"INCLUDE_DIR={inc}",
+                    f"STAGE_DIR={stage}",
+                    "test-install",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            expected = [
+                "www/luci-static/resources/view/zwrt-dash/overview.js",
+                "www/luci-static/resources/view/zwrt-dash/overview.css",
+                "www/luci-static/resources/view/zwrt-dash/ap3000m-model.png",
+                "www/luci-static/resources/zwrt_dash/fmt.js",
+                "www/luci-static/resources/zwrt_dash/model.js",
+                "www/luci-static/resources/zwrt_dash/charts.js",
+                "www/luci-static/resources/zwrt_dash/topology.js",
+                "www/luci-static/resources/zwrt_dash/clients.js",
+                "www/luci-static/resources/zwrt_dash/drawer.js",
+                "usr/share/luci/menu.d/luci-app-zwrt-dash.json",
+                "usr/share/rpcd/acl.d/luci-app-zwrt-dash.json",
+                "usr/share/rpcd/ucode/zwrt-dash.uc",
+                "etc/config/zwrt_dash",
+                "lib/upgrade/keep.d/luci-app-zwrt-dash",
+                "etc/uci-defaults/95-zwrt-dash",
+            ]
+            for rel in expected:
+                self.assertTrue((stage / rel).is_file(), f"Missing installed file: {rel}")
+
     def test_frontend_js_syntax_and_contracts(self):
-        js_path = ROOT / "htdocs/luci-static/resources/view/zwrt-dash/overview.js"
-        js = js_path.read_text(encoding="utf-8")
-        self.assertIn("object: 'luci.zwrt_dash'", js)
-        self.assertIn("view/zwrt-dash/overview.css", js)
-        self.assertIn("view/zwrt-dash/ap3000m-model.png", js)
-        self.assertIn("caps.turboacc_path", js)
-        self.assertIn("caps.fan_path", js)
-        self.assertIn("caps.ota_path", js)
-        if NODE:
-            res = subprocess.run([NODE, "--check", str(js_path)], capture_output=True, text=True)
-            self.assertEqual(res.returncode, 0, res.stderr)
+        for rel in MODULE_FILES:
+            fp = ROOT / rel
+            self.assertTrue(fp.is_file(), f"Missing JS file: {rel}")
+            if NODE:
+                res = subprocess.run([NODE, "--check", str(fp)], capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, f"{rel}: {res.stderr}")
+
+        js = (ROOT / "htdocs/luci-static/resources/view/zwrt-dash/overview.js").read_text(encoding="utf-8")
+        for token in (
+            "object: 'luci.zwrt_dash'",
+            "view/zwrt-dash/overview.css",
+            "view/zwrt-dash/ap3000m-model.png",
+            "caps.turboacc_path",
+            "caps.fan_path",
+            "caps.ota_path",
+            "zwrt_dash.topology",
+            "zwrt_dash.drawer",
+            "zwrt_dash.clients",
+        ):
+            self.assertIn(token, js)
+
+    @unittest.skipUnless(NODE, "node runtime required")
+    def test_frontend_model_and_fmt_logic_in_node(self):
+        script = f"""
+const fs = require('fs');
+const assert = require('assert');
+function loadLuciMod(relPath, deps) {{
+	const src = fs.readFileSync('{ROOT}/' + relPath, 'utf8');
+	const keys = Object.keys(deps);
+	const vals = keys.map(k => deps[k]);
+	const fn = new Function(...keys, src);
+	return fn(...vals);
+}}
+const baseclass = {{ extend: (obj) => obj }};
+const zfmt = loadLuciMod('htdocs/luci-static/resources/zwrt_dash/fmt.js', {{ baseclass }});
+assert.strictEqual(zfmt.lookupVendor('a4:5e:60:11:22:33'), 'Apple');
+assert.strictEqual(zfmt.isRandomizedMac('02:aa:bb:cc:dd:ee'), true);
+assert.strictEqual(zfmt.isRandomizedMac('a4:5e:60:11:22:33'), false);
+assert.strictEqual(zfmt.fmtRate(12500000, 'bits'), '100 Mbps');
+assert.strictEqual(zfmt.fmtRate(1048576, 'bytes'), '1.00 MB/s');
+
+const idRand = zfmt.resolveClientIdentity({{ mac: '02:00:5e:00:53:07' }});
+assert.strictEqual(idRand.source, '随机 MAC');
+
+const zmodel = loadLuciMod('htdocs/luci-static/resources/zwrt_dash/model.js', {{ baseclass, zfmt }});
+const store = zmodel.createStore();
+const basePayload = {{
+	capabilities: {{ modem: true, fan: true, turboacc: true, turboacc_path: 'admin/network/zwrt-turboacc' }},
+	system: {{ hostname: 'AP3000M', model: 'AirPi AP3000M', uptime: 3600, load: ['0.20','0.15','0.10'], cpu: {{ total: 1000, idle: 800, cores: 2 }}, mem: {{ total_kb: 512000, avail_kb: 320000, used_kb: 192000, used_pct: 37, cached_kb: 64000, buffers_kb: 12000 }}, disk: {{ mount: '/overlay', total_kb: 500000, used_kb: 50000, avail_kb: 450000, used_pct: 10 }} }},
+	thermal: {{ cpu_c: 48.2, wifi_c: 51.0, has_fan: true, fan_pwm: 90, fan_pct: 35, fan_mode: 'auto', fan_mode_cn: '智能', fan_daemon: true }},
+	ports: [ {{ dev: 'eth0', label: '2.5G LAN', role: 'lan', up: true, speed: 2500, rx_bytes: 1000, tx_bytes: 2000, rx_errors: 0, tx_errors: 0, rx_dropped: 0, tx_dropped: 0 }} ],
+	uplink: {{ primary: 'fm350', iface: 'eth2', label: '5G 蜂窝', rx_bytes: 10000, tx_bytes: 5000, rx_errors: 0, tx_errors: 0 }},
+	wan: {{ iface: 'eth1', up: false, rx_bytes: 0, tx_bytes: 0 }},
+	fm350: {{ available: true, active: true, operator: '中国电信', rat: '5G NR SA', band: 'N78', bandwidth: '100MHz', rsrp: -82, sinr: 18, rsrq: -10, modem_c: 46.5, rx_bytes: 10000, tx_bytes: 5000 }},
+	services: {{ fastpath: 'flow_offloading', hw_offload: true, tcpcca: 'bbr' }},
+	wifi: {{ radios: [ {{ device: 'radio1', band: '5 GHz', band_key: '5g', up: true, channel: 36, freq_mhz: 5180, width_mhz: 80, generation: 'Wi-Fi 6', rx_bytes: 1000, tx_bytes: 5000, ifaces: [ {{ ifname: 'phy1-ap0', ssid: 'ZWRT-5G', up: true }} ] }} ], stations: 2 }},
+	clients: [
+		{{ mac: 'a4:5e:60:11:22:33', ip: '192.168.10.20', dhcp_name: 'MacBook-Pro', type: 'wifi', radio: 'radio1', band: '5 GHz', band_key: '5g', ssid: 'ZWRT-5G', signal_dbm: -52, tx_rate_mbps: 1201, rx_rate_mbps: 864, generation: 'Wi-Fi 6', tx_bytes: 10000, rx_bytes: 2000, tx_packets: 1000, tx_retries: 10, tx_failed: 0 }},
+		{{ mac: '02:00:5e:00:53:07', ip: '192.168.10.21', type: 'wifi', radio: 'radio1', band: '5 GHz', band_key: '5g', ssid: 'ZWRT-5G', signal_dbm: -79, tx_rate_mbps: 144, generation: 'Wi-Fi 4', tx_bytes: 500, rx_bytes: 200, tx_packets: 200, tx_retries: 15, tx_failed: 0 }}
+	]
+}};
+const d1 = store.ingest(basePayload);
+assert.strictEqual(d1.health.attentionCount, 1);
+assert.strictEqual(d1.health.tone, 'warn');
+assert.strictEqual(d1.clients[0]._exp.score, 100);
+assert.ok(d1.clients[1]._exp.score < 70);
+const ins = zmodel.computeRadioInsight(basePayload.wifi.radios[0], d1.clients, 0, 0);
+assert.strictEqual(ins.tone, 'warn');
+console.log('NODE_LOGIC_OK');
+"""
+        res = subprocess.run([NODE, "-e", script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("NODE_LOGIC_OK", res.stdout)
 
     @unittest.skipUnless(UCODE, "ucode runtime required")
-    def test_ucode_rpcd_multi_device_summary(self):
+    def test_ucode_rpcd_multi_device_and_v2_endpoints(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             mock_lib = root / "lib"
             mock_lib.mkdir()
             (mock_lib / "uci.uc").write_text(
                 """'use strict';
+let store = {
+	zwrt_dash: {
+		ui: { '.type': 'prefs', unit: 'bits', compact_topo: '0', low_power: '0', chart_style: 'area' },
+		a_aabbccddee01: { '.type': 'alias', mac: 'aa:bb:cc:dd:ee:01', name: '主力 MacBook', icon: 'laptop', ignore_signal_warn: '0' }
+	},
+	turboacc: {
+		config: { fastpath: 'flow_offloading', fastpath_fo_hw: '1' }
+	},
+	wireless: {
+		radio0: { '.type': 'wifi-device', band: '2g', channel: '6', htmode: 'HE20', txpower: '20' },
+		radio1: { '.type': 'wifi-device', band: '5g', channel: '36', htmode: 'HE80', txpower: '23' }
+	},
+	network: {
+		lan: { ipaddr: '192.168.10.1' },
+		fm350: { device: 'eth2' }
+	}
+};
 export function cursor() {
 	return {
 		get: function(pkg, sec, opt) {
-			if (pkg == 'turboacc' && opt == 'fastpath') return 'flow_offloading';
-			if (pkg == 'turboacc' && opt == 'fastpath_fo_hw') return '0';
-			if (pkg == 'wireless' && opt == 'band') return '5g';
-			return null;
+			return store[pkg] && store[pkg][sec] ? store[pkg][sec][opt] : null;
 		},
+		set: function(pkg, sec, opt, val) {
+			if (!store[pkg]) store[pkg] = {};
+			if (val == null) {
+				if (!store[pkg][sec]) store[pkg][sec] = {};
+				store[pkg][sec]['.type'] = opt;
+			} else {
+				if (!store[pkg][sec]) store[pkg][sec] = {};
+				store[pkg][sec][opt] = val;
+			}
+		},
+		delete: function(pkg, sec) {
+			if (store[pkg]) delete store[pkg][sec];
+		},
+		commit: function(pkg) { return true; },
 		foreach: function(pkg, stype, cb) {
-			if (pkg == 'wireless' && stype == 'wifi-iface')
-				cb({ ssid: 'ZWRT-5G', device: 'radio1', disabled: '0', encryption: 'sae-mixed' });
+			if (!store[pkg]) return;
+			for (let k in keys(store[pkg])) {
+				let s = store[pkg][k];
+				if (s['.type'] == stype) {
+					let copy = { '.name': k };
+					for (let fk in keys(s))
+						copy[fk] = s[fk];
+					cb(copy);
+				}
+			}
 		}
 	};
 };
@@ -90,8 +270,7 @@ export function cursor() {
                 encoding="utf-8",
             )
 
-            # Build two sysroots: (1) AirPi AP3000M, (2) Generic x86_64 router without 5G/fan
-            def make_sysroot(name, *, board, model, tag_file, tag_val, ports, has_modem, has_fan):
+            def make_sysroot(name, *, board, model, tag_file, tag_val, ports, has_modem, has_fan, with_wifi_mock=False):
                 sr = root / name
                 files = {
                     "tmp/sysinfo/board_name": board + "\n",
@@ -99,25 +278,73 @@ export function cursor() {
                     "proc/sys/kernel/hostname": "ZWRT-Test\n",
                     "proc/uptime": "12345.67 9999.00\n",
                     "proc/loadavg": "0.12 0.08 0.04 1/90 42\n",
-                    "proc/stat": "cpu  100 10 50 800 20 0 0 0 0 0\n",
-                    "proc/meminfo": "MemTotal: 1024000 kB\nMemAvailable: 700000 kB\n",
-                    "proc/net/route": "Iface\tDestination\tGateway\n" + ports[0] + "\t00000000\t0100A8C0\n",
+                    "proc/stat": "cpu  100 10 50 800 20 0 0 0 0 0\ncpu0 50 5 25 400 10 0 0 0 0 0\ncpu1 50 5 25 400 10 0 0 0 0 0\n",
+                    "proc/meminfo": "MemTotal: 512000 kB\nMemFree: 200000 kB\nMemAvailable: 340000 kB\nBuffers: 18000 kB\nCached: 92000 kB\n",
+                    "proc/net/route": "Iface\tDestination\tGateway\n" + (ports[-1] if has_modem else ports[0]) + "\t00000000\t0100A8C0\n",
                     "proc/sys/net/ipv4/tcp_congestion_control": "bbr\n",
-                    "tmp/dhcp.leases": "1799999999 aa:bb:cc:dd:ee:ff 192.168.10.50 MacBook *\n",
+                    "tmp/dhcp.leases": "1799999999 aa:bb:cc:dd:ee:01 192.168.10.50 MacBook *\n1799999999 00:11:32:aa:bb:cc 192.168.10.60 Synology-NAS *\n",
+                    "proc/net/arp": "IP address HW type Flags HW address Mask Device\n192.168.10.50 0x1 0x2 aa:bb:cc:dd:ee:01 * br-lan\n192.168.10.60 0x1 0x2 00:11:32:aa:bb:cc * br-lan\n",
                     "sys/class/thermal/thermal_zone0/temp": "46500\n",
                     "sys/class/thermal/thermal_zone0/type": "cpu_thermal\n",
                     "usr/share/luci/menu.d/luci-app-zwrt-ota.json": "{}\n",
                     "usr/share/luci/menu.d/luci-app-zwrt-turboacc.json": "{}\n",
+                    "etc/config/zwrt_dash": "config prefs 'ui'\n\toption unit 'bits'\n",
                     tag_file.lstrip("/"): tag_val + "\n",
                 }
                 for p in ports:
                     files[f"sys/class/net/{p}/carrier"] = "1\n"
                     files[f"sys/class/net/{p}/speed"] = "2500\n"
                     files[f"sys/class/net/{p}/operstate"] = "up\n"
+                    files[f"sys/class/net/{p}/duplex"] = "full\n"
                     files[f"sys/class/net/{p}/statistics/rx_bytes"] = "1048576\n"
-                    files[f"sys/class/net/{p}/statistics/tx_bytes"] = "524288\n"
+                    files[f"sys/class/net/{p}/statistics/tx_bytes"] = "2097152\n"
                     files[f"sys/class/net/{p}/statistics/rx_errors"] = "0\n"
                     files[f"sys/class/net/{p}/statistics/tx_errors"] = "0\n"
+                    files[f"sys/class/net/{p}/statistics/rx_dropped"] = "0\n"
+                    files[f"sys/class/net/{p}/statistics/tx_dropped"] = "0\n"
+                if with_wifi_mock:
+                    files["sys/class/net/phy1-ap0/statistics/rx_bytes"] = "500000\n"
+                    files["sys/class/net/phy1-ap0/statistics/tx_bytes"] = "4500000\n"
+                    files["tmp/zwrt-dash-mock/wireless_status.json"] = json.dumps({
+                        "radio1": {
+                            "up": True,
+                            "disabled": False,
+                            "config": {"band": "5g", "channel": "36", "htmode": "HE80", "txpower": 23},
+                            "interfaces": [{"ifname": "phy1-ap0", "config": {"ssid": "ZWRT-5G", "encryption": "sae-mixed", "network": ["lan"]}}],
+                        }
+                    })
+                    files["tmp/zwrt-dash-mock/iw_info.txt"] = (
+                        "Interface phy1-ap0\n"
+                        "\tssid ZWRT-5G\n"
+                        "\tchannel 36 (5180 MHz), width: 80 MHz\n"
+                        "\ttxpower 23.00 dBm\n"
+                        "\tnoise: -96 dBm\n"
+                    )
+                    files["tmp/zwrt-dash-mock/iw_stations.txt"] = (
+                        "Station aa:bb:cc:dd:ee:01 (on phy1-ap0)\n"
+                        "\tinactive time:\t150 ms\n"
+                        "\trx bytes:\t123456\n"
+                        "\ttx bytes:\t987654\n"
+                        "\ttx packets:\t1000\n"
+                        "\ttx retries:\t12\n"
+                        "\ttx failed:\t1\n"
+                        "\tsignal:\t-52 dBm\n"
+                        "\ttx bitrate:\t1201.0 MBit/s 80MHz HE-MCS 11 HE-NSS 2\n"
+                        "\trx bitrate:\t864.7 MBit/s 80MHz HE-MCS 9 HE-NSS 2\n"
+                        "\tWMM/WME:\tyes\n"
+                        "\tconnected time:\t4200 seconds\n"
+                    )
+                    files["tmp/zwrt-dash-mock/bridge_fdb.txt"] = (
+                        "00:11:32:aa:bb:cc dev eth0 master br-lan\n"
+                        "aa:bb:cc:dd:ee:01 dev phy1-ap0 master br-lan\n"
+                    )
+                    files["tmp/zwrt-dash-mock/fm350.json"] = json.dumps({
+                        "status": {
+                            "pdp": {"active": True, "ipv4": "10.88.12.34", "apn": "ctnet"},
+                            "signal": {"operator_name": "中国电信", "rat": "5G NR SA", "band": "N78", "bandwidth": "100MHz", "rsrp": -84, "sinr": 20, "rsrq": -10, "overall": 92, "overall_grade": "优秀"},
+                            "temperature": {"modem": 45.8},
+                        }
+                    })
                 for rel, content in files.items():
                     fp = sr / rel
                     fp.parent.mkdir(parents=True, exist_ok=True)
@@ -143,6 +370,7 @@ export function cursor() {
                 ports=["eth0", "eth1", "eth2"],
                 has_modem=True,
                 has_fan=True,
+                with_wifi_mock=True,
             )
             sr_x86 = make_sysroot(
                 "sr-x86",
@@ -163,7 +391,10 @@ let mod = fn();
 if (!mod || !mod['luci.zwrt_dash'] || !mod['luci.ap3000m_dash'])
 	die('missing ubus object');
 let out = mod['luci.zwrt_dash'].summary.call();
-print(sprintf('%J\\n', out));
+let bad = mod['luci.zwrt_dash'].set_alias.call({{ args: {{ mac: 'invalid', name: 'x', icon: 'auto', ignore_signal_warn: false }} }});
+let good = mod['luci.zwrt_dash'].set_alias.call({{ args: {{ mac: '00:11:32:aa:bb:cc', name: '客厅 NAS', icon: 'nas', ignore_signal_warn: false }} }});
+let pref = mod['luci.zwrt_dash'].save_prefs.call({{ args: {{ unit: 'bytes', compact_topo: true, low_power: false, chart_style: 'bar' }} }});
+print(sprintf('%J\\n', {{ summary: out, bad, good, pref }}));
 """,
                 encoding="utf-8",
             )
@@ -173,20 +404,40 @@ print(sprintf('%J\\n', out));
                 args += ["-L", UCODE_LIB]
             args.append(str(harness))
 
-            for sr, exp_board, exp_modem, exp_ports in (
-                (sr_ap, "airpi,ap3000m", True, ["eth0", "eth1"]),
-                (sr_x86, "generic,x86-64", False, ["eth0", "eth1", "eth2", "eth3"]),
-            ):
-                env = dict(os.environ, ZWRT_DASH_SYSROOT=str(sr))
-                res = subprocess.run(args, capture_output=True, text=True, env=env)
-                self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
-                data = json.loads(res.stdout)
-                self.assertEqual(data["system"]["board_name"], exp_board)
-                self.assertEqual(data["capabilities"]["modem"], exp_modem)
-                self.assertEqual([p["dev"] for p in data["ports"]], exp_ports)
-                self.assertEqual(data["capabilities"]["turboacc_path"], "admin/network/zwrt-turboacc")
-                self.assertEqual(data["capabilities"]["ota_path"], "admin/system/zwrt-ota")
-                self.assertEqual(data["clients_count"], 1)
+            # AP3000M full v2 telemetry check
+            res_ap = subprocess.run(args, capture_output=True, text=True, env=dict(os.environ, ZWRT_DASH_SYSROOT=str(sr_ap)))
+            self.assertEqual(res_ap.returncode, 0, res_ap.stderr + res_ap.stdout)
+            bundle = json.loads(res_ap.stdout)
+            data = bundle["summary"]
+            self.assertEqual(data["version"], "2.0.0")
+            self.assertEqual(data["system"]["board_name"], "airpi,ap3000m")
+            self.assertEqual(data["system"]["cpu"]["cores"], 2)
+            self.assertEqual(data["uplink"]["primary"], "fm350")
+            self.assertEqual(data["fm350"]["operator"], "中国电信")
+            self.assertEqual([p["dev"] for p in data["ports"]], ["eth0", "eth1"])
+            self.assertEqual(data["wifi"]["stations"], 1)
+            by_radio = {r["device"]: r for r in data["wifi"]["radios"]}
+            self.assertEqual(by_radio["radio1"]["noise_dbm"], -96)
+            self.assertEqual(by_radio["radio1"]["freq_mhz"], 5180)
+            self.assertEqual(by_radio["radio1"]["width_mhz"], 80)
+            by_mac = {c["mac"]: c for c in data["clients"]}
+            self.assertEqual(by_mac["aa:bb:cc:dd:ee:01"]["type"], "wifi")
+            self.assertEqual(by_mac["aa:bb:cc:dd:ee:01"]["alias"], "主力 MacBook")
+            self.assertEqual(by_mac["aa:bb:cc:dd:ee:01"]["generation"], "Wi-Fi 6")
+            self.assertEqual(by_mac["00:11:32:aa:bb:cc"]["type"], "wired")
+            self.assertEqual(by_mac["00:11:32:aa:bb:cc"]["port"], "eth0")
+            self.assertFalse(bundle["bad"]["ok"])
+            self.assertTrue(bundle["good"]["ok"])
+            self.assertEqual(bundle["pref"]["prefs"]["unit"], "bytes")
+
+            # Generic x86_64 check
+            res_x86 = subprocess.run(args, capture_output=True, text=True, env=dict(os.environ, ZWRT_DASH_SYSROOT=str(sr_x86)))
+            self.assertEqual(res_x86.returncode, 0, res_x86.stderr + res_x86.stdout)
+            d_x86 = json.loads(res_x86.stdout)["summary"]
+            self.assertEqual(d_x86["system"]["board_name"], "generic,x86-64")
+            self.assertFalse(d_x86["capabilities"]["modem"])
+            self.assertEqual(d_x86["uplink"]["primary"], "wan")
+            self.assertEqual([p["dev"] for p in d_x86["ports"]], ["eth0", "eth1", "eth2", "eth3"])
 
 
 if __name__ == "__main__":

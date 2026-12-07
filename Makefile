@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: MIT
-# luci-app-zwrt-dash —— ZWRT 多机型通用硬件状态仪表盘
+# luci-app-zwrt-dash —— ZWRT 多机型交互式网络拓扑与硬件状态仪表盘 v2.0
 #
-# 全架构自包含包（PKGARCH:=all，不依赖 luci.mk），原生适配 ZWRT / Aurora 主题：
-# 自动探测 5G 蜂窝模组（FM350-GL）、多源温度与智能风扇（zwrt-fancontrol）、
-# 物理网口链路、无线电与终端、TurboACC 加速状态与实时双栈流量示波器；
-# 在 AirPi AP3000M 上展示实拍 CNC 数字孪生，在其它机型上自动切换通用硬件孪生视图。
+# 全架构自包含包（PKGARCH:=all，不依赖 luci.mk），原生适配 ZWRT / Aurora 明暗双主题：
+# 顶部健康体检条 + 6 枚微图诊断卡、交互式实时网络拓扑 × AP3000M CNC 实拍数字孪生、
+# 5 分钟多泳道吞吐示波器、Wi-Fi 频谱占用射频卡、5G NR 深度遥测、
+# 客户端体验评分/OUI 厂商识别与右侧滑出式 Inspector 详情抽屉（支持 UCI 别名持久化）。
 
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-zwrt-dash
-PKG_VERSION:=1.0.0
+PKG_VERSION:=2.0.0
 PKG_RELEASE:=1
 
 PKG_LICENSE:=MIT
@@ -22,17 +22,17 @@ define Package/$(PKG_NAME)
   SECTION:=luci
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
-  TITLE:=ZWRT 硬件状态仪表盘
+  TITLE:=ZWRT 硬件状态与网络拓扑仪表盘
   DEPENDS:=+luci-base +rpcd-mod-ucode
   CONFLICTS:=luci-app-ap3000m-dash
   PKGARCH:=all
 endef
 
 define Package/$(PKG_NAME)/description
-  ZWRT 全架构通用硬件状态仪表盘：按设备硬件能力自动呈现 5G 蜂窝射频或 WAN 广域网上行、
-  物理网口链路、多源温度与风扇占空比、实时流量示波器、系统资源环形表与活跃终端；
-  为 AirPi AP3000M 内置 CNC 实拍数字孪生，其它机型自动渲染通用矢量硬件孪生，
-  并深度联动 ZWRT 主题、OTA、风扇温控与 TurboACC 生态。
+  ZWRT 全架构通用硬件状态与实时网络拓扑仪表盘 v2.0：
+  内置健康诊断条与 6 枚微图卡、5G/WAN 双上行实时流光拓扑、AirPi AP3000M CNC 实拍数字孪生
+  （通用机型自动切换矢量硬件孪生）、5 分钟多泳道吞吐图表、Wi-Fi 频谱占用射频卡、
+  全能终端洞察表（iw station + 网桥 FDB + 轻量 OUI + 体验评分）及右侧滑出式 Inspector 详情抽屉。
 endef
 
 define Build/Prepare
@@ -43,6 +43,7 @@ define Build/Compile
 endef
 
 define Package/$(PKG_NAME)/conffiles
+/etc/config/zwrt_dash
 endef
 
 define Package/$(PKG_NAME)/install
@@ -53,6 +54,20 @@ define Package/$(PKG_NAME)/install
 		$(1)/www/luci-static/resources/view/zwrt-dash/overview.css
 	$(INSTALL_DATA) ./htdocs/luci-static/resources/view/zwrt-dash/ap3000m-model.png \
 		$(1)/www/luci-static/resources/view/zwrt-dash/ap3000m-model.png
+
+	$(INSTALL_DIR) $(1)/www/luci-static/resources/zwrt_dash
+	$(INSTALL_DATA) ./htdocs/luci-static/resources/zwrt_dash/fmt.js \
+		$(1)/www/luci-static/resources/zwrt_dash/fmt.js
+	$(INSTALL_DATA) ./htdocs/luci-static/resources/zwrt_dash/model.js \
+		$(1)/www/luci-static/resources/zwrt_dash/model.js
+	$(INSTALL_DATA) ./htdocs/luci-static/resources/zwrt_dash/charts.js \
+		$(1)/www/luci-static/resources/zwrt_dash/charts.js
+	$(INSTALL_DATA) ./htdocs/luci-static/resources/zwrt_dash/topology.js \
+		$(1)/www/luci-static/resources/zwrt_dash/topology.js
+	$(INSTALL_DATA) ./htdocs/luci-static/resources/zwrt_dash/clients.js \
+		$(1)/www/luci-static/resources/zwrt_dash/clients.js
+	$(INSTALL_DATA) ./htdocs/luci-static/resources/zwrt_dash/drawer.js \
+		$(1)/www/luci-static/resources/zwrt_dash/drawer.js
 
 	$(INSTALL_DIR) $(1)/usr/share/luci/menu.d
 	$(INSTALL_DATA) ./root/usr/share/luci/menu.d/luci-app-zwrt-dash.json \
@@ -65,6 +80,14 @@ define Package/$(PKG_NAME)/install
 	$(INSTALL_DIR) $(1)/usr/share/rpcd/ucode
 	$(INSTALL_DATA) ./root/usr/share/rpcd/ucode/zwrt-dash.uc \
 		$(1)/usr/share/rpcd/ucode/zwrt-dash.uc
+
+	$(INSTALL_DIR) $(1)/etc/config
+	$(INSTALL_CONF) ./root/etc/config/zwrt_dash \
+		$(1)/etc/config/zwrt_dash
+
+	$(INSTALL_DIR) $(1)/lib/upgrade/keep.d
+	$(INSTALL_DATA) ./root/lib/upgrade/keep.d/luci-app-zwrt-dash \
+		$(1)/lib/upgrade/keep.d/luci-app-zwrt-dash
 
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
 	$(INSTALL_BIN) ./root/etc/uci-defaults/95-zwrt-dash \
