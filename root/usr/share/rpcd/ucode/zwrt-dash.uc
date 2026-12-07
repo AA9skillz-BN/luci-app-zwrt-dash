@@ -474,7 +474,7 @@ function parseRateLine(val) {
 	let width = 20;
 	let mcs = '';
 	let gen = 'Legacy';
-	let rm = match(val, /([0-9]+(?:\.[0-9]+)?)\s*MBit\/s/i);
+	let rm = match(val, /([0-9]+(\.[0-9]+)?)\s*MBit\/s/i);
 	if (rm)
 		rate = +rm[1];
 	let wm = match(val, /(\d+)\s*MHz/i);
@@ -492,7 +492,7 @@ function parseRateLine(val) {
 		gen = 'Wi-Fi 5';
 		let mm = match(val, /(VHT-MCS\s+\d+)/);
 		mcs = mm ? mm[1] : 'VHT';
-	} else if (match(val, /\bMCS\s+\d+/)) {
+	} else if (match(val, /(^|[^A-Za-z0-9-])MCS\s+\d+/)) {
 		gen = 'Wi-Fi 4';
 		let mm = match(val, /(MCS\s+\d+)/);
 		mcs = mm ? mm[1] : 'HT';
@@ -607,15 +607,15 @@ function parseIwInfoBlock(raw) {
 		}
 		if (!cur)
 			continue;
-		let cm = match(line, /channel\s+(\d+)\s+\((\d+)\s*MHz\)(?:,\s*width:\s*(\d+)\s*MHz)?/i);
+		let cm = match(line, /channel\s+(\d+)\s+\((\d+)\s*MHz\)(,\s*width:\s*(\d+)\s*MHz)?/i);
 		if (cm) {
 			cur.channel = int(cm[1]);
 			cur.freq_mhz = int(cm[2]);
-			if (cm[3])
-				cur.width_mhz = int(cm[3]);
+			if (cm[4])
+				cur.width_mhz = int(cm[4]);
 			continue;
 		}
-		let tm = match(line, /txpower\s+([0-9]+(?:\.[0-9]+)?)\s*dBm/i);
+		let tm = match(line, /txpower\s+([0-9]+(\.[0-9]+)?)\s*dBm/i);
 		if (tm) {
 			cur.txpower_dbm = int(+tm[1] + 0.5);
 			continue;
