@@ -1405,7 +1405,7 @@ const methods = {
 			if (!match(mac, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/))
 				return { ok: false, error: 'invalid_mac' };
 
-			let cleanName = trimStr(replace(args.name || '', /[\x00-\x1f\x7f]/g, ''));
+			let cleanName = trimStr(replace(args.name || '', /[[:cntrl:]]/g, ''));
 			if (length(cleanName) > 48)
 				cleanName = substr(cleanName, 0, 48);
 
