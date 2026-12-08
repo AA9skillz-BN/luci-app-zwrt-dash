@@ -29,7 +29,7 @@ class ZwrtDashTests(unittest.TestCase):
     def test_package_layout_makefile_menu_acl_and_assets(self):
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         self.assertIn("PKG_NAME:=luci-app-zwrt-dash", makefile)
-        self.assertIn("PKG_VERSION:=2.0.0", makefile)
+        self.assertIn("PKG_VERSION:=2.0.1", makefile)
         self.assertIn("CONFLICTS:=luci-app-ap3000m-dash", makefile)
         self.assertIn("PKGARCH:=all", makefile)
         self.assertNotIn("$$f", makefile, "Must not use shell $$var loops inside OpenWrt BuildPackage install")
@@ -152,8 +152,16 @@ class ZwrtDashTests(unittest.TestCase):
             "zwrt_dash.topology",
             "zwrt_dash.drawer",
             "zwrt_dash.clients",
+            "zwrt.dash.snapshot.v2",
+            "typeof sessionStorage",
         ):
             self.assertIn(token, js)
+
+        uc = (ROOT / "root/usr/share/rpcd/ucode/zwrt-dash.uc").read_text(encoding="utf-8")
+        self.assertIn("FM350_CACHE_FILE", uc)
+        self.assertIn("function ubusCall(", uc)
+        self.assertIn("function scanServiceProcs(", uc)
+        self.assertNotIn("(?:", uc, "ucode uses POSIX ERE; PCRE non-capturing groups fail")
 
     @unittest.skipUnless(NODE, "node runtime required")
     def test_frontend_model_and_fmt_logic_in_node(self):
@@ -409,7 +417,7 @@ print(sprintf('%J\\n', {{ summary: out, bad, good, pref }}));
             self.assertEqual(res_ap.returncode, 0, res_ap.stderr + res_ap.stdout)
             bundle = json.loads(res_ap.stdout)
             data = bundle["summary"]
-            self.assertEqual(data["version"], "2.0.0")
+            self.assertEqual(data["version"], "2.0.1")
             self.assertEqual(data["system"]["board_name"], "airpi,ap3000m")
             self.assertEqual(data["system"]["cpu"]["cores"], 2)
             self.assertEqual(data["uplink"]["primary"], "fm350")

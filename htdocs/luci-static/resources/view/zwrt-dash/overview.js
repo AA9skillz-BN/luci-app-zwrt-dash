@@ -35,10 +35,12 @@ var callSavePrefs = rpc.declare({
 });
 
 var PREF_STORAGE_KEY = 'zwrt.dash.prefs.v2';
+var SNAP_STORAGE_KEY = 'zwrt.dash.snapshot.v2';
+var SNAP_TTL_MS = 180000;
 
 function loadLocalPrefs() {
 	try {
-		var raw = window.localStorage && window.localStorage.getItem(PREF_STORAGE_KEY);
+		var raw = (typeof window !== 'undefined' && window.localStorage) && window.localStorage.getItem(PREF_STORAGE_KEY);
 		if (raw) return JSON.parse(raw);
 	} catch (e) {}
 	return null;
@@ -46,8 +48,31 @@ function loadLocalPrefs() {
 
 function saveLocalPrefs(p) {
 	try {
-		if (window.localStorage)
+		if (typeof window !== 'undefined' && window.localStorage)
 			window.localStorage.setItem(PREF_STORAGE_KEY, JSON.stringify(p));
+	} catch (e) {}
+}
+
+function loadCachedSummary() {
+	if (typeof sessionStorage === 'undefined')
+		return null;
+	try {
+		var raw = sessionStorage.getItem(SNAP_STORAGE_KEY);
+		if (!raw) return null;
+		var obj = JSON.parse(raw);
+		if (!obj || !obj.ts || (Date.now() - obj.ts) > SNAP_TTL_MS || !obj.data || !obj.data.system)
+			return null;
+		return obj.data;
+	} catch (e) {
+		return null;
+	}
+}
+
+function saveCachedSummary(data) {
+	if (typeof sessionStorage === 'undefined' || !data || !data.system)
+		return;
+	try {
+		sessionStorage.setItem(SNAP_STORAGE_KEY, JSON.stringify({ ts: Date.now(), data: data }));
 	} catch (e) {}
 }
 
@@ -66,15 +91,26 @@ function kpiIconSvg(kind) {
 
 return view.extend({
 	load: function() {
-		return callSummary().catch(function() { return {}; });
+		var cached = loadCachedSummary();
+		if (cached) {
+			return Promise.resolve({ _fromCache: true, data: cached });
+		}
+		return callSummary().then(function(res) {
+			if (res && res.system) saveCachedSummary(res);
+			return { _fromCache: false, data: res || {} };
+		}).catch(function() {
+			return { _fromCache: false, data: {} };
+		});
 	},
 
-	render: function(initial) {
+	render: function(loaded) {
+		var fromCache = !!(loaded && loaded._fromCache);
+		var initial = (loaded && loaded._fromCache !== undefined) ? (loaded.data || {}) : (loaded || {});
 		if (!document.getElementById('zwrt-dash-css')) {
 			var link = document.createElement('link');
 			link.id = 'zwrt-dash-css';
 			link.rel = 'stylesheet';
-			link.href = L.resource('view/zwrt-dash/overview.css') + '?v=2.0.0';
+			link.href = L.resource('view/zwrt-dash/overview.css') + '?v=2.0.1';
 			document.head.appendChild(link);
 		}
 
@@ -608,6 +644,7 @@ return view.extend({
 
 		function applyData(data) {
 			if (!data || !data.system) return;
+			saveCachedSummary(data);
 			latestData = data;
 			latestDerived = store.ingest(data);
 			renderAll(latestData, latestDerived);
@@ -679,6 +716,12 @@ return view.extend({
 		});
 
 		applyData(initial || {});
+		if (fromCache) {
+			/* SWR 缓存首帧秒出后，异步拉取实时遥测无缝更新 */
+			callSummary().then(function(fresh) {
+				if (fresh && fresh.system) applyData(fresh);
+			}).catch(function() {});
+		}
 
 		poll.add(function() {
 			if (document.visibilityState === 'hidden')

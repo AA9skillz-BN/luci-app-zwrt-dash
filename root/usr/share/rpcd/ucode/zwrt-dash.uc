@@ -1,9 +1,24 @@
 'use strict';
 
-import { readfile, writefile, popen, access, lsdir } from 'fs';
+import { readfile, writefile, popen, access, lsdir, rename, unlink } from 'fs';
 import { cursor } from 'uci';
 
 const SYSROOT = getenv('ZWRT_DASH_SYSROOT') || '';
+
+const FM350_CACHE_FILE = '/tmp/fm350.cache.status';
+const FM350_BG_LOCK = '/tmp/fm350.bg.status.lock';
+const FM350_FRESH_TTL = 25;
+const FM350_STALE_MAX = 300;
+const FM350_BG_LOCK_TTL = 15;
+
+let _ubusMod = null;
+let _ubusTried = false;
+let _cachedArch = null;
+let _cachedKernel = null;
+let _diskCache = { ts: 0, val: null };
+let _fanCache = { ts: 0, val: null };
+let _procCache = { ts: 0, openbox: false, openclash: false };
+let _iwInfoCache = { ts: 0, key: '', raw: '' };
 
 const ALLOWED_ICONS = {
 	auto: true,
@@ -49,6 +64,89 @@ function runCmd(cmd) {
 	let out = fd.read('all') || '';
 	fd.close();
 	return out;
+}
+
+/* Native in-process ubus IPC for external daemons (e.g. netifd).
+ * NEVER call rpcd-hosted luci.* objects here to avoid single-threaded rpcd deadlock. */
+function ubusCall(obj, method, params) {
+	if (SYSROOT)
+		return null;
+	if (!_ubusTried) {
+		_ubusTried = true;
+		try {
+			_ubusMod = require('ubus');
+		} catch (e) {
+			_ubusMod = null;
+		}
+	}
+	if (_ubusMod) {
+		try {
+			let conn = _ubusMod.connect();
+			if (conn) {
+				let res = conn.call(obj, method, params || {});
+				conn.disconnect();
+				if (res != null)
+					return res;
+			}
+		} catch (e) {}
+	}
+	let raw = runCmd(`ubus call ${obj} ${method} 2>/dev/null`);
+	if (raw) {
+		try {
+			return json(raw);
+		} catch (e) {}
+	}
+	return null;
+}
+
+/* Zero-fork /proc process presence scan (cached 5s) replacing pgrep forks. */
+function scanServiceProcs(needOpenbox, needOpenclash) {
+	if (SYSROOT || (!needOpenbox && !needOpenclash))
+		return { openbox: false, openclash: false };
+	let now = time();
+	if ((now - _procCache.ts) <= 5)
+		return { openbox: _procCache.openbox, openclash: _procCache.openclash };
+
+	let foundOb = false;
+	let foundOc = false;
+	for (let entry in (lsdir('/proc') || [])) {
+		if (!match(entry, /^[0-9]+$/))
+			continue;
+		if (needOpenclash && !foundOc) {
+			let comm = trimStr(readfile(`/proc/${entry}/comm`));
+			if (comm == 'clash')
+				foundOc = true;
+		}
+		if (needOpenbox && !foundOb) {
+			let cmd = readfile(`/proc/${entry}/cmdline`);
+			if (cmd && index(cmd, 'openbox-panel') >= 0)
+				foundOb = true;
+		}
+		if ((!needOpenbox || foundOb) && (!needOpenclash || foundOc))
+			break;
+	}
+	_procCache = { ts: now, openbox: foundOb, openclash: foundOc };
+	return { openbox: foundOb, openclash: foundOc };
+}
+
+function readCachedArch() {
+	if (_cachedArch != null && !SYSROOT)
+		return _cachedArch;
+	let v = trimStr(runCmd('uname -m')) || '';
+	if (!SYSROOT)
+		_cachedArch = v;
+	return v;
+}
+
+function readCachedKernel() {
+	if (_cachedKernel != null && !SYSROOT)
+		return _cachedKernel;
+	let v = trimStr(readfile(sp('/proc/sys/kernel/osrelease'))) || '';
+	if (!v)
+		v = trimStr(runCmd('uname -r')) || '';
+	if (!SYSROOT)
+		_cachedKernel = v;
+	return v;
 }
 
 function readMemInfo() {
@@ -102,6 +200,9 @@ function readCpuStat() {
 }
 
 function readDiskOverlay() {
+	let now = time();
+	if (!SYSROOT && _diskCache.val != null && (now - _diskCache.ts) <= 30)
+		return _diskCache.val;
 	let mount = access(sp('/overlay')) != null ? '/overlay' : '/';
 	let target = SYSROOT ? sp('/') : mount;
 	let out = runCmd(`df -Pk ${target} 2>/dev/null || df -Pk / 2>/dev/null`);
@@ -112,13 +213,16 @@ function readDiskOverlay() {
 	let total = int(cols[1] || 0);
 	let used = int(cols[2] || 0);
 	let avail = int(cols[3] || 0);
-	return {
+	let res = {
 		mount,
 		total_kb: total,
 		used_kb: used,
 		avail_kb: avail,
 		used_pct: total > 0 ? int((used * 100) / total) : 0
 	};
+	if (!SYSROOT)
+		_diskCache = { ts: now, val: res };
+	return res;
 }
 
 function readThermalAndFan() {
@@ -181,19 +285,27 @@ function readThermalAndFan() {
 	let fan_daemon = false;
 
 	if (!SYSROOT && has_zwrt_fan) {
-		let jraw = runCmd('/usr/bin/zwrt-fanctl status --json 2>/dev/null');
-		try {
-			let jst = json(jraw);
-			if (jst && jst.fan) {
-				if (jst.fan.duty != null)
-					pwm = int(jst.fan.duty);
-				if (jst.fan.rpm != null && int(jst.fan.rpm) >= 0)
-					fan_rpm = int(jst.fan.rpm);
-				fan_mode = jst.fan.mode_effective || (jst.config && jst.config.mode) || 'auto';
-				fan_mode_cn = (fan_mode == 'auto') ? '智能' : (fan_mode == 'manual' ? '手动' : (fan_mode == 'crit_guard' ? '高温守护' : (fan_mode == 'selftest' ? '自检' : '兜底')));
-				fan_daemon = !!jst.daemon_running;
-			}
-		} catch (e) {}
+		let now = time();
+		let fdata = null;
+		if (_fanCache.val != null && (now - _fanCache.ts) <= 5) {
+			fdata = _fanCache.val;
+		} else {
+			let jraw = runCmd('/usr/bin/zwrt-fanctl status --json 2>/dev/null');
+			try {
+				fdata = json(jraw);
+				if (fdata && fdata.fan)
+					_fanCache = { ts: now, val: fdata };
+			} catch (e) {}
+		}
+		if (fdata && fdata.fan) {
+			if (fdata.fan.duty != null)
+				pwm = int(fdata.fan.duty);
+			if (fdata.fan.rpm != null && int(fdata.fan.rpm) >= 0)
+				fan_rpm = int(fdata.fan.rpm);
+			fan_mode = fdata.fan.mode_effective || (fdata.config && fdata.config.mode) || 'auto';
+			fan_mode_cn = (fan_mode == 'auto') ? '智能' : (fan_mode == 'manual' ? '手动' : (fan_mode == 'crit_guard' ? '高温守护' : (fan_mode == 'selftest' ? '自检' : '兜底')));
+			fan_daemon = !!fdata.daemon_running;
+		}
 	} else if (!SYSROOT && has_legacy_fan) {
 		let fout = runCmd('/usr/bin/airpi-fanctl status 2>/dev/null');
 		for (let line in split(fout, '\n')) {
@@ -251,14 +363,9 @@ function detectDefaultRouteIface() {
 
 function readLanIp(u) {
 	if (!SYSROOT) {
-		let raw = runCmd('ubus call network.interface.lan status 2>/dev/null');
-		if (raw) {
-			try {
-				let st = json(raw);
-				if (st && st['ipv4-address'] && length(st['ipv4-address']) > 0)
-					return st['ipv4-address'][0].address || '';
-			} catch (e) {}
-		}
+		let st = ubusCall('network.interface.lan', 'status', {});
+		if (st && st['ipv4-address'] && length(st['ipv4-address']) > 0)
+			return st['ipv4-address'][0].address || '';
 	}
 	try {
 		let ip = u.get('network', 'lan', 'ipaddr');
@@ -277,28 +384,23 @@ function readWanSummary(boardName, fmDev) {
 	let dns = [];
 
 	if (!SYSROOT) {
-		let raw = runCmd('ubus call network.interface.wan status 2>/dev/null');
-		if (raw) {
-			try {
-				let st = json(raw);
-				if (st) {
-					up = !!st.up;
-					proto = st.proto || '';
-					iface = st.l3_device || st.device || '';
-					if (st['ipv4-address'] && length(st['ipv4-address']) > 0)
-						ipv4 = st['ipv4-address'][0].address || '';
-					if (st.route) {
-						for (let r in st.route) {
-							if (r.target == '0.0.0.0' && r.nexthop) {
-								gateway = r.nexthop;
-								break;
-							}
-						}
+		let st = ubusCall('network.interface.wan', 'status', {});
+		if (st) {
+			up = !!st.up;
+			proto = st.proto || '';
+			iface = st.l3_device || st.device || '';
+			if (st['ipv4-address'] && length(st['ipv4-address']) > 0)
+				ipv4 = st['ipv4-address'][0].address || '';
+			if (st.route) {
+				for (let r in st.route) {
+					if (r.target == '0.0.0.0' && r.nexthop) {
+						gateway = r.nexthop;
+						break;
 					}
-					if (st['dns-server'] && length(st['dns-server']) > 0)
-						dns = slice(st['dns-server'], 0, 2);
 				}
-			} catch (e) {}
+			}
+			if (st['dns-server'] && length(st['dns-server']) > 0)
+				dns = slice(st['dns-server'], 0, 2);
 		}
 	}
 	if (!iface) {
@@ -330,6 +432,66 @@ function readWanSummary(boardName, fmDev) {
 		rx_errors: isSafeIface(iface) ? (readNum(`/sys/class/net/${iface}/statistics/rx_errors`) || 0) : 0,
 		tx_errors: isSafeIface(iface) ? (readNum(`/sys/class/net/${iface}/statistics/tx_errors`) || 0) : 0
 	};
+}
+
+/* Read shared /tmp/fm350.cache.status written by luci-app-zwrt-fm350 (<1ms, zero fork). */
+function readFm350CacheEntry() {
+	let txt = readfile(sp(FM350_CACHE_FILE));
+	if (!txt)
+		return null;
+	let nl = index(txt, '\n');
+	if (nl < 0)
+		return null;
+	let tsMatch = match(substr(txt, 0, nl), /^[0-9]+/);
+	if (!tsMatch)
+		return null;
+	let age = time() - int(tsMatch[0]);
+	if (age < 0)
+		age = 0;
+	let raw = substr(txt, nl + 1);
+	if (!length(raw) || substr(raw, 0, 1) != '{')
+		return null;
+	return { age, raw };
+}
+
+function writeFm350CacheAtomic(raw) {
+	if (SYSROOT || !raw || substr(raw, 0, 1) != '{')
+		return;
+	let tmp = FM350_CACHE_FILE + '.dash.' + time();
+	let body = '' + time() + '\n' + raw;
+	if (writefile(tmp, body)) {
+		if (!rename(tmp, FM350_CACHE_FILE)) {
+			writefile(FM350_CACHE_FILE, body);
+			try { unlink(tmp); } catch (e) {}
+		}
+	}
+}
+
+/* Non-blocking background refresh of /tmp/fm350.cache.status (never blocks rpcd). */
+function bgRefreshFm350Cache() {
+	if (SYSROOT)
+		return;
+	let lockTxt = readfile(FM350_BG_LOCK);
+	if (lockTxt) {
+		let lm = match(lockTxt, /^[0-9]+/);
+		if (lm && (time() - int(lm[0])) < FM350_BG_LOCK_TTL)
+			return;
+	}
+	if (!writefile(FM350_BG_LOCK, '' + time()))
+		return;
+	let outTmp = '/tmp/fm350.dash.bg.out';
+	let cacheTmp = FM350_CACHE_FILE + '.dashbg';
+	let shCmd = `(timeout 6 fm350d status 2>/dev/null > '${outTmp}'; `
+		+ `if [ -s '${outTmp}' ] && grep -q '^{' '${outTmp}' 2>/dev/null; then `
+		+ `{ date +%s; cat '${outTmp}'; } > '${cacheTmp}' && mv -f '${cacheTmp}' '${FM350_CACHE_FILE}'; `
+		+ `fi; rm -f '${outTmp}' '${cacheTmp}' '${FM350_BG_LOCK}') </dev/null >/dev/null 2>&1 &`;
+	try {
+		let fd = popen(shCmd, 'r');
+		if (fd)
+			fd.close();
+	} catch (e) {
+		try { unlink(FM350_BG_LOCK); } catch (e2) {}
+	}
 }
 
 function readFm350(dev) {
@@ -364,10 +526,17 @@ function readFm350(dev) {
 		return res;
 
 	let raw = '';
-	if (SYSROOT) {
+	let cached = readFm350CacheEntry();
+	if (cached && cached.age <= FM350_STALE_MAX) {
+		raw = cached.raw;
+		if (!SYSROOT && cached.age > FM350_FRESH_TTL)
+			bgRefreshFm350Cache();
+	} else if (SYSROOT) {
 		raw = readfile(sp('/tmp/zwrt-dash-mock/fm350.json')) || '';
 	} else {
 		raw = runCmd('timeout 3 fm350d status 2>/dev/null');
+		if (raw)
+			writeFm350CacheAtomic(raw);
 	}
 	if (raw) {
 		try {
@@ -702,16 +871,14 @@ function readWifiAndStations(u) {
 		});
 	} catch (e) {}
 
-	let wsRaw = '';
-	if (SYSROOT) {
-		wsRaw = readfile(sp('/tmp/zwrt-dash-mock/wireless_status.json')) || '';
-	} else {
-		wsRaw = runCmd('ubus call network.wireless status 2>/dev/null');
-	}
-
 	let wsParsed = null;
-	if (wsRaw) {
-		try { wsParsed = json(wsRaw); } catch (e) {}
+	if (SYSROOT) {
+		let wsRaw = readfile(sp('/tmp/zwrt-dash-mock/wireless_status.json')) || '';
+		if (wsRaw) {
+			try { wsParsed = json(wsRaw); } catch (e) {}
+		}
+	} else {
+		wsParsed = ubusCall('network.wireless', 'status', {});
 	}
 
 	if (wsParsed) {
@@ -829,9 +996,10 @@ function readWifiAndStations(u) {
 		} catch (e) {}
 	}
 
-	// Collect iw info + station dump in ONE batched command (or sysroot mock files)
+	// Collect iw info (15s cached) + station dump + bridge fdb in ONE batched shell command
 	let iwInfoRaw = '';
 	let staRaw = '';
+	let fdbRaw = null;
 	if (SYSROOT) {
 		iwInfoRaw = readfile(sp('/tmp/zwrt-dash-mock/iw_info.txt')) || '';
 		staRaw = readfile(sp('/tmp/zwrt-dash-mock/iw_stations.txt')) || '';
@@ -847,11 +1015,38 @@ function readWifiAndStations(u) {
 					push(ifnames, d);
 			}
 		}
-		if (length(ifnames) > 0) {
-			let listStr = join(' ', ifnames);
-			iwInfoRaw = runCmd(`for i in ${listStr}; do iw dev "$i" info 2>/dev/null; n=$(iwinfo "$i" info 2>/dev/null | sed -n 's/.*Noise:[[:space:]]*\\(-\\?[0-9]\\+\\).*/\\1/p' | head -n1); [ -n "$n" ] && echo "	noise: $n dBm"; done`);
-			staRaw = runCmd(`for i in ${listStr}; do iw dev "$i" station dump 2>/dev/null; done`);
+		let listStr = join(' ', ifnames);
+		let now = time();
+		let needIwInfo = (length(ifnames) > 0) && (_iwInfoCache.key != listStr || (now - _iwInfoCache.ts) > 15);
+		let cmdParts = [];
+		if (needIwInfo) {
+			push(cmdParts, `printf '===ZW_IW_INFO===\\n'; for i in ${listStr}; do iw dev "$i" info 2>/dev/null; n=$(iwinfo "$i" info 2>/dev/null | sed -n 's/.*Noise:[[:space:]]*\\(-\\?[0-9]\\+\\).*/\\1/p' | head -n1); [ -n "$n" ] && echo "	noise: $n dBm"; done`);
 		}
+		if (length(ifnames) > 0) {
+			push(cmdParts, `printf '===ZW_IW_STA===\\n'; for i in ${listStr}; do iw dev "$i" station dump 2>/dev/null; done`);
+		}
+		push(cmdParts, `printf '===ZW_FDB===\\n'; bridge fdb show 2>/dev/null`);
+		let batch = runCmd(join('; ', cmdParts));
+		let curSec = '';
+		let infoLines = [];
+		let staLines = [];
+		let fdbLines = [];
+		for (let line in split(batch, '\n')) {
+			if (line == '===ZW_IW_INFO===') { curSec = 'info'; continue; }
+			if (line == '===ZW_IW_STA===') { curSec = 'sta'; continue; }
+			if (line == '===ZW_FDB===') { curSec = 'fdb'; continue; }
+			if (curSec == 'info') push(infoLines, line);
+			else if (curSec == 'sta') push(staLines, line);
+			else if (curSec == 'fdb') push(fdbLines, line);
+		}
+		if (needIwInfo) {
+			iwInfoRaw = join('\n', infoLines);
+			_iwInfoCache = { ts: now, key: listStr, raw: iwInfoRaw };
+		} else if (length(ifnames) > 0) {
+			iwInfoRaw = _iwInfoCache.raw;
+		}
+		staRaw = join('\n', staLines);
+		fdbRaw = join('\n', fdbLines);
 	}
 
 	let iwMap = parseIwInfoBlock(iwInfoRaw);
@@ -902,7 +1097,8 @@ function readWifiAndStations(u) {
 	return {
 		radios,
 		stations_list: stations,
-		stations: length(stations)
+		stations: length(stations),
+		fdb_raw: fdbRaw
 	};
 }
 
@@ -914,7 +1110,7 @@ function isMulticastMac(mac) {
 	return v != null && ((v & 1) == 1);
 }
 
-function readBridgeFdb(ports) {
+function readBridgeFdb(ports, prefetchedRaw) {
 	let portSet = {};
 	let portMap = {};
 	for (let p in ports) {
@@ -927,6 +1123,8 @@ function readBridgeFdb(ports) {
 	let raw = '';
 	if (SYSROOT) {
 		raw = readfile(sp('/tmp/zwrt-dash-mock/bridge_fdb.txt')) || '';
+	} else if (prefetchedRaw != null) {
+		raw = prefetchedRaw;
 	} else {
 		raw = runCmd('bridge fdb show 2>/dev/null');
 	}
@@ -1311,19 +1509,20 @@ const methods = {
 			let up_raw = trimStr(readfile(sp('/proc/uptime')));
 			let load_raw = trimStr(readfile(sp('/proc/loadavg')));
 			let load_parts = split(load_raw, ' ');
-			let arch = trimStr(runCmd('uname -m')) || '';
-			let kernel = trimStr(runCmd('uname -r')) || '';
+			let arch = readCachedArch();
+			let kernel = readCachedKernel();
 
-			let openbox_running = !SYSROOT && has_openbox && trimStr(runCmd('pgrep -f "openbox-panel" >/dev/null 2>&1 && echo 1 || echo 0')) == '1';
+			let procState = scanServiceProcs(has_openbox, has_openclash);
+			let openbox_running = procState.openbox;
 			let openbox_tun = access(sp('/sys/class/net/openbox-tun')) != null;
-			let openclash_running = !SYSROOT && has_openclash && trimStr(runCmd('pgrep -x "clash" >/dev/null 2>&1 && echo 1 || echo 0')) == '1';
+			let openclash_running = procState.openclash;
 
 			let fastpath = u.get('turboacc', 'config', 'fastpath') || 'disabled';
 			let hw_offload = u.get('turboacc', 'config', 'fastpath_fo_hw') == '1';
 			let tcpcca = trimStr(readfile(sp('/proc/sys/net/ipv4/tcp_congestion_control'))) || 'cubic';
 
 			let wifiData = readWifiAndStations(u);
-			let fdbData = readBridgeFdb(ports);
+			let fdbData = readBridgeFdb(ports, wifiData.fdb_raw);
 			let netData = readDhcpAndArp();
 			let dashCfg = readDashConfig(u);
 			let unified = buildUnifiedClients(wifiData, fdbData, netData, dashCfg.aliases);
@@ -1338,7 +1537,7 @@ const methods = {
 				p.clients_count = wiredPerPort[p.dev] || 0;
 
 			return {
-				version: '2.0.0',
+				version: '2.0.1',
 				ts: time(),
 				capabilities: {
 					modem: has_modem,
