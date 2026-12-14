@@ -34,6 +34,19 @@ var callSavePrefs = rpc.declare({
 	expect: {}
 });
 
+var callNetProbe = rpc.declare({
+	object: 'luci.zwrt_dash',
+	method: 'net_probe',
+	expect: {}
+});
+
+var callWol = rpc.declare({
+	object: 'luci.zwrt_dash',
+	method: 'wol',
+	params: [ 'mac', 'iface' ],
+	expect: {}
+});
+
 var PREF_STORAGE_KEY = 'zwrt.dash.prefs.v2';
 var SNAP_STORAGE_KEY = 'zwrt.dash.snapshot.v2';
 var SNAP_TTL_MS = 180000;
@@ -110,7 +123,7 @@ return view.extend({
 			var link = document.createElement('link');
 			link.id = 'zwrt-dash-css';
 			link.rel = 'stylesheet';
-			link.href = L.resource('view/zwrt-dash/overview.css') + '?v=2.0.1';
+			link.href = L.resource('view/zwrt-dash/overview.css') + '?v=2.1.0';
 			document.head.appendChild(link);
 		}
 
@@ -132,11 +145,12 @@ return view.extend({
 			'<div class="zd-orb is-ok" data-zd="orb"><span class="zd-orb-core"></span></div>' +
 			'<div class="zd-hero-copy">' +
 			'<h2 class="zd-hero-title" data-zd="headline">正在加载遥测…</h2>' +
-			'<div class="zd-hero-sub" data-zd="subtitle">ZWRT 硬件仪表盘 v2.0</div>' +
+			'<div class="zd-hero-sub" data-zd="subtitle">ZWRT 硬件仪表盘 v2.1</div>' +
 			'</div>' +
 			'</div>' +
 			'<div class="zd-hero-controls">' +
 			'<span class="zd-live-pill" data-zd="live-pill"><i class="zd-live-dot"></i><span>实时刷新</span></span>' +
+			'<button type="button" class="zd-ctrl-btn" data-act="net-probe" title="手动一键检测网关、国内 DNS 与国际出口延迟">延迟体检</button>' +
 			'<div class="zd-seg-ctrl" role="group" aria-label="速率单位">' +
 			'<button type="button" data-act="unit" data-val="bits">bps</button>' +
 			'<button type="button" data-act="unit" data-val="bytes">B/s</button>' +
@@ -144,6 +158,8 @@ return view.extend({
 			'<button type="button" class="zd-ctrl-btn" data-act="low-power" title="关闭流光动效并降低轮询频率">节能模式</button>' +
 			'</div>' +
 			'</header>' +
+
+			'<section class="zd-probe-bar" data-zd="probe-bar" style="display:none"></section>' +
 
 			'<section class="zd-kpi-strip" data-zd="kpi-strip"></section>' +
 
@@ -199,6 +215,9 @@ return view.extend({
 						if (fresh && fresh.system) applyData(fresh);
 					});
 				});
+			},
+			onWol: function(mac) {
+				return callWol(mac, 'br-lan');
 			}
 		});
 
@@ -678,6 +697,50 @@ return view.extend({
 				prefs.low_power = !prefs.low_power;
 				persistPrefs();
 				renderAll(latestData, latestDerived);
+			});
+		}
+
+		var probeBtn = root.querySelector('[data-act="net-probe"]');
+		var probeBar = root.querySelector('[data-zd="probe-bar"]');
+		if (probeBtn && probeBar) {
+			probeBtn.addEventListener('click', function() {
+				probeBtn.disabled = true;
+				probeBtn.textContent = '测速中…';
+				probeBar.style.display = 'flex';
+				probeBar.innerHTML = '<span class="zd-probe-title">正在检测网络出口延迟…</span>';
+				callNetProbe().then(function(res) {
+					probeBtn.disabled = false;
+					probeBtn.textContent = '延迟体检';
+					var targets = (res && res.targets) || [];
+					if (!targets.length) {
+						probeBar.innerHTML = '<span class="zd-probe-title">延迟体检失败</span><button type="button" class="zd-probe-close" data-act="close-probe">✕</button>';
+					} else {
+						var items = targets.map(function(t) {
+							var tone = !t.ok ? 'bad' : (t.avg_ms < 30 ? 'ok' : (t.avg_ms < 90 ? 'warn' : 'bad'));
+							var val = t.ok ? (t.avg_ms.toFixed(1) + ' ms') : '超时';
+							var loss = t.loss_pct > 0 ? (' · 丢包 ' + t.loss_pct + '%') : '';
+							return '<span class="zd-probe-item is-' + tone + '">' +
+								'<i class="zd-probe-dot"></i>' +
+								'<span class="zd-probe-lbl">' + zfmt.escHtml(t.label) + '</span>' +
+								'<span class="zd-probe-host">' + zfmt.escHtml(t.host) + '</span>' +
+								'<strong class="zd-probe-val">' + zfmt.escHtml(val + loss) + '</strong>' +
+								'</span>';
+						}).join('');
+						probeBar.innerHTML = '<span class="zd-probe-title">网络延迟体检</span><div class="zd-probe-items">' + items + '</div><button type="button" class="zd-probe-close" data-act="close-probe" aria-label="关闭体检条">✕</button>';
+					}
+					var closeBtn = probeBar.querySelector('[data-act="close-probe"]');
+					if (closeBtn) {
+						closeBtn.addEventListener('click', function() {
+							probeBar.style.display = 'none';
+						});
+					}
+				}, function() {
+					probeBtn.disabled = false;
+					probeBtn.textContent = '延迟体检';
+					probeBar.innerHTML = '<span class="zd-probe-title">无法执行延迟体检</span><button type="button" class="zd-probe-close" data-act="close-probe">✕</button>';
+					var closeBtn = probeBar.querySelector('[data-act="close-probe"]');
+					if (closeBtn) closeBtn.addEventListener('click', function() { probeBar.style.display = 'none'; });
+				});
 			});
 		}
 

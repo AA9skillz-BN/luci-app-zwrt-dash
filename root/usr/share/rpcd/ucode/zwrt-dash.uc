@@ -1537,7 +1537,7 @@ const methods = {
 				p.clients_count = wiredPerPort[p.dev] || 0;
 
 			return {
-				version: '2.0.1',
+				version: '2.1.0',
 				ts: time(),
 				capabilities: {
 					modem: has_modem,
@@ -1670,6 +1670,136 @@ const methods = {
 			} catch (e) {
 				return { ok: false, error: 'uci_commit_failed' };
 			}
+		}
+	},
+
+	net_probe: {
+		call: function() {
+			if (SYSROOT) {
+				let mockRaw = readfile(sp('/tmp/zwrt-dash-mock/net_probe.json'));
+				if (mockRaw) {
+					try {
+						let parsed = json(mockRaw);
+						if (type(parsed) == 'object')
+							return parsed;
+					} catch (e) {}
+				}
+				return {
+					ok: true,
+					ts: time(),
+					targets: [
+						{ id: 'gw', label: '默认网关', host: '10.0.0.1', ok: true, avg_ms: 1.2, loss_pct: 0 },
+						{ id: 'cn_dns', label: '国内 DNS', host: '223.5.5.5', ok: true, avg_ms: 18.4, loss_pct: 0 },
+						{ id: 'global', label: '国际出口', host: '1.1.1.1', ok: true, avg_ms: 42.6, loss_pct: 0 }
+					]
+				};
+			}
+
+			// Parse default gateway IPv4 from /proc/net/route (little-endian hex)
+			let gwIp = '';
+			let routeRaw = readfile(sp('/proc/net/route'));
+			if (routeRaw) {
+				let lines = split(routeRaw, '\n');
+				for (let i = 1; i < length(lines); i++) {
+					let cols = split(trimStr(lines[i]), /[ \t]+/);
+					if (length(cols) >= 3 && cols[1] == '00000000' && match(cols[2], /^[0-9A-Fa-f]{8}$/) && cols[2] != '00000000') {
+						let h = cols[2];
+						let b1 = hex(substr(h, 6, 2));
+						let b2 = hex(substr(h, 4, 2));
+						let b3 = hex(substr(h, 2, 2));
+						let b4 = hex(substr(h, 0, 2));
+						gwIp = `${b1}.${b2}.${b3}.${b4}`;
+						break;
+					}
+				}
+			}
+
+			let plan = [];
+			if (gwIp && match(gwIp, /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/))
+				push(plan, { id: 'gw', label: '默认网关', host: gwIp });
+			push(plan, { id: 'cn_dns', label: '国内 DNS', host: '223.5.5.5' });
+			push(plan, { id: 'global', label: '国际出口', host: '1.1.1.1' });
+
+			let shParts = [
+				'probe_one() { ' +
+				'out=$(ping -c 2 -W 1 -q "$2" 2>/dev/null); ' +
+				'loss=$(printf "%s\\n" "$out" | sed -n "s/.* \\([0-9][0-9]*\\)% packet loss.*/\\1/p" | head -n 1); ' +
+				'avg=$(printf "%s\\n" "$out" | sed -n "s/.*= [0-9.][0-9.]*\\/\\([0-9.][0-9.]*\\)\\/.*/\\1/p" | head -n 1); ' +
+				'printf "%s|%s|%s|%s\\n" "$1" "$2" "${loss:-100}" "${avg:-}"; ' +
+				'}; '
+			];
+			for (let t in plan)
+				push(shParts, `probe_one '${t.id}' '${t.host}' & `);
+			push(shParts, 'wait');
+
+			let out = runCmd(join('', shParts));
+			let byId = {};
+			for (let line in split(out, '\n')) {
+				let parts = split(trimStr(line), '|');
+				if (length(parts) >= 4) {
+					let loss = int(parts[2] || '100');
+					let avgStr = parts[3] || '';
+					let avg = length(avgStr) ? (0 + avgStr) : null;
+					byId[parts[0]] = {
+						ok: (loss < 100 && avg != null),
+						avg_ms: avg != null ? (int(avg * 10 + 0.5) / 10) : null,
+						loss_pct: loss
+					};
+				}
+			}
+
+			let targets = [];
+			for (let t in plan) {
+				let r = byId[t.id] || { ok: false, avg_ms: null, loss_pct: 100 };
+				push(targets, {
+					id: t.id,
+					label: t.label,
+					host: t.host,
+					ok: r.ok,
+					avg_ms: r.avg_ms,
+					loss_pct: r.loss_pct
+				});
+			}
+
+			return { ok: true, ts: time(), targets };
+		}
+	},
+
+	wol: {
+		args: {
+			mac: 'string',
+			iface: 'string'
+		},
+		call: function(req) {
+			let args = (req && req.args) || {};
+			let mac = lc(trimStr(args.mac || ''));
+			if (!match(mac, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/))
+				return { ok: false, error: 'invalid_mac' };
+
+			let iface = trimStr(args.iface || 'br-lan');
+			if (!isSafeIface(iface))
+				iface = 'br-lan';
+
+			if (SYSROOT)
+				return { ok: true, mac, iface, method: 'mock' };
+
+			let hasEtherwake = (access('/usr/bin/etherwake') != null || access('/usr/sbin/etherwake') != null);
+			if (hasEtherwake) {
+				let res = trimStr(runCmd(`etherwake -i '${iface}' '${mac}' 2>&1 && echo __OK__`));
+				if (index(res, '__OK__') >= 0)
+					return { ok: true, mac, iface, method: 'etherwake' };
+				return { ok: false, error: 'etherwake_failed', message: res };
+			}
+
+			let hasWol = (access('/usr/bin/wol') != null || access('/usr/sbin/wol') != null);
+			if (hasWol) {
+				let res = trimStr(runCmd(`wol '${mac}' 2>&1 && echo __OK__`));
+				if (index(res, '__OK__') >= 0)
+					return { ok: true, mac, iface, method: 'wol' };
+				return { ok: false, error: 'wol_failed', message: res };
+			}
+
+			return { ok: false, error: 'wol_tool_missing', message: '路由器未安装 etherwake 或 wol 工具' };
 		}
 	}
 };

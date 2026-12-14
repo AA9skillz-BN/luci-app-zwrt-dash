@@ -126,13 +126,15 @@ function createDrawer(hostEl, callbacks) {
 
 		html += '<div class="zd-drawer-body">';
 
-		// Action row: Rename + Settings link
+		// Action row: Rename + WoL + Settings link
 		html += '<div class="zd-dact-bar">' +
 			'<button type="button" class="zd-dact-btn" data-dact="toggle-rename">✎ 备注与图标</button>' +
+			'<button type="button" class="zd-dact-btn" data-dact="wol" title="向该设备发送 Wake-on-LAN 唤醒魔术包">⚡ 唤醒 (WoL)</button>' +
 			(c.type === 'wifi'
 				? '<a class="zd-dact-link" href="' + L.url('admin/network/wireless') + '">无线设置 ›</a>'
 				: '<a class="zd-dact-link" href="' + L.url('admin/network/network') + '">接口设置 ›</a>') +
-			'</div>';
+			'</div>' +
+			'<div class="zd-wol-msg" data-zd-wol-msg style="display:none"></div>';
 
 		// Inline alias editor form
 		if (state.editingAlias) {
@@ -469,6 +471,38 @@ function createDrawer(hostEl, callbacks) {
 				render();
 				var inp = panel.querySelector('.zd-af-input');
 				if (inp) inp.focus();
+			});
+		}
+
+		var wolBtn = panel.querySelector('[data-dact="wol"]');
+		if (wolBtn) {
+			wolBtn.addEventListener('click', function() {
+				if (!callbacks || !callbacks.onWol) return;
+				var msgEl = panel.querySelector('[data-zd-wol-msg]');
+				wolBtn.disabled = true;
+				wolBtn.textContent = '发送中…';
+				callbacks.onWol(state.id).then(function(res) {
+					wolBtn.disabled = false;
+					wolBtn.textContent = '⚡ 唤醒 (WoL)';
+					if (msgEl) {
+						msgEl.style.display = 'block';
+						if (res && res.ok) {
+							msgEl.className = 'zd-wol-msg is-ok';
+							msgEl.textContent = '✓ 已发送唤醒包至 ' + state.id.toUpperCase() + (res.method ? ' (' + res.method + ')' : '');
+						} else {
+							msgEl.className = 'zd-wol-msg is-err';
+							msgEl.textContent = '✗ ' + ((res && (res.message || res.error)) || '发送失败');
+						}
+					}
+				}, function(err) {
+					wolBtn.disabled = false;
+					wolBtn.textContent = '⚡ 唤醒 (WoL)';
+					if (msgEl) {
+						msgEl.style.display = 'block';
+						msgEl.className = 'zd-wol-msg is-err';
+						msgEl.textContent = '✗ ' + ((err && err.message) || '发送失败');
+					}
+				});
 			});
 		}
 

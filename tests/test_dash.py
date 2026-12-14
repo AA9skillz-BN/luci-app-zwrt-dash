@@ -29,7 +29,7 @@ class ZwrtDashTests(unittest.TestCase):
     def test_package_layout_makefile_menu_acl_and_assets(self):
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         self.assertIn("PKG_NAME:=luci-app-zwrt-dash", makefile)
-        self.assertIn("PKG_VERSION:=2.0.1", makefile)
+        self.assertIn("PKG_VERSION:=2.1.0", makefile)
         self.assertIn("CONFLICTS:=luci-app-ap3000m-dash", makefile)
         self.assertIn("PKGARCH:=all", makefile)
         self.assertNotIn("$$f", makefile, "Must not use shell $$var loops inside OpenWrt BuildPackage install")
@@ -402,7 +402,10 @@ let out = mod['luci.zwrt_dash'].summary.call();
 let bad = mod['luci.zwrt_dash'].set_alias.call({{ args: {{ mac: 'invalid', name: 'x', icon: 'auto', ignore_signal_warn: false }} }});
 let good = mod['luci.zwrt_dash'].set_alias.call({{ args: {{ mac: '00:11:32:aa:bb:cc', name: '客厅 NAS', icon: 'nas', ignore_signal_warn: false }} }});
 let pref = mod['luci.zwrt_dash'].save_prefs.call({{ args: {{ unit: 'bytes', compact_topo: true, low_power: false, chart_style: 'bar' }} }});
-print(sprintf('%J\\n', {{ summary: out, bad, good, pref }}));
+let probe = mod['luci.zwrt_dash'].net_probe.call();
+let wolBad = mod['luci.zwrt_dash'].wol.call({{ args: {{ mac: 'bad-mac', iface: 'br-lan' }} }});
+let wolOk = mod['luci.zwrt_dash'].wol.call({{ args: {{ mac: '00:11:32:aa:bb:cc', iface: 'br-lan' }} }});
+print(sprintf('%J\\n', {{ summary: out, bad, good, pref, probe, wolBad, wolOk }}));
 """,
                 encoding="utf-8",
             )
@@ -417,7 +420,7 @@ print(sprintf('%J\\n', {{ summary: out, bad, good, pref }}));
             self.assertEqual(res_ap.returncode, 0, res_ap.stderr + res_ap.stdout)
             bundle = json.loads(res_ap.stdout)
             data = bundle["summary"]
-            self.assertEqual(data["version"], "2.0.1")
+            self.assertEqual(data["version"], "2.1.0")
             self.assertEqual(data["system"]["board_name"], "airpi,ap3000m")
             self.assertEqual(data["system"]["cpu"]["cores"], 2)
             self.assertEqual(data["uplink"]["primary"], "fm350")
@@ -437,6 +440,11 @@ print(sprintf('%J\\n', {{ summary: out, bad, good, pref }}));
             self.assertFalse(bundle["bad"]["ok"])
             self.assertTrue(bundle["good"]["ok"])
             self.assertEqual(bundle["pref"]["prefs"]["unit"], "bytes")
+            self.assertTrue(bundle["probe"]["ok"])
+            self.assertEqual(len(bundle["probe"]["targets"]), 3)
+            self.assertFalse(bundle["wolBad"]["ok"])
+            self.assertTrue(bundle["wolOk"]["ok"])
+            self.assertEqual(bundle["wolOk"]["method"], "mock")
 
             # Generic x86_64 check
             res_x86 = subprocess.run(args, capture_output=True, text=True, env=dict(os.environ, ZWRT_DASH_SYSROOT=str(sr_x86)))
