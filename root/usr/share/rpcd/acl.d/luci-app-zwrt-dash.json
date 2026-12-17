@@ -9,7 +9,7 @@
 		},
 		"write": {
 			"ubus": {
-				"luci.zwrt_dash": [ "set_alias", "save_prefs", "wol" ]
+				"luci.zwrt_dash": [ "set_alias", "save_prefs", "wol", "kick_client" ]
 			}
 		}
 	}

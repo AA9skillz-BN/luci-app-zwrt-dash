@@ -1801,6 +1801,36 @@ const methods = {
 
 			return { ok: false, error: 'wol_tool_missing', message: '路由器未安装 etherwake 或 wol 工具' };
 		}
+	},
+
+	kick_client: {
+		args: {
+			mac: 'string',
+			iface: 'string'
+		},
+		call: function(req) {
+			let args = (req && req.args) || {};
+			let mac = lc(trimStr(args.mac || ''));
+			if (!match(mac, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/))
+				return { ok: false, error: 'invalid_mac' };
+
+			let iface = trimStr(args.iface || '');
+			if (!iface || !isSafeIface(iface))
+				return { ok: false, error: 'invalid_iface' };
+
+			if (SYSROOT)
+				return { ok: true, mac, iface, method: 'mock' };
+
+			let res = ubusCall('hostapd.' + iface, 'del_client', {
+				addr: mac,
+				reason: 5,
+				deauth: true,
+				ban_time: 30000
+			});
+			if (res != null)
+				return { ok: true, mac, iface, ban_secs: 30 };
+			return { ok: false, error: 'hostapd_kick_failed', message: '无法通知 hostapd 断开该终端（请确认接口在线）' };
+		}
 	}
 };
 

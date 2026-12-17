@@ -29,7 +29,7 @@ class ZwrtDashTests(unittest.TestCase):
     def test_package_layout_makefile_menu_acl_and_assets(self):
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         self.assertIn("PKG_NAME:=luci-app-zwrt-dash", makefile)
-        self.assertIn("PKG_VERSION:=2.1.0", makefile)
+        self.assertIn("PKG_VERSION:=2.2.0", makefile)
         self.assertIn("CONFLICTS:=luci-app-ap3000m-dash", makefile)
         self.assertIn("PKGARCH:=all", makefile)
         self.assertNotIn("$$f", makefile, "Must not use shell $$var loops inside OpenWrt BuildPackage install")

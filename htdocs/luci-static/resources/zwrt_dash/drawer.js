@@ -126,10 +126,13 @@ function createDrawer(hostEl, callbacks) {
 
 		html += '<div class="zd-drawer-body">';
 
-		// Action row: Rename + WoL + Settings link
+		// Action row: Rename + WoL + Wi-Fi Kick + Settings link
 		html += '<div class="zd-dact-bar">' +
 			'<button type="button" class="zd-dact-btn" data-dact="toggle-rename">✎ 备注与图标</button>' +
 			'<button type="button" class="zd-dact-btn" data-dact="wol" title="向该设备发送 Wake-on-LAN 唤醒魔术包">⚡ 唤醒 (WoL)</button>' +
+			((c.type === 'wifi' && c.iface)
+				? '<button type="button" class="zd-dact-btn is-danger" data-dact="kick" data-kick-iface="' + zfmt.escHtml(c.iface) + '" title="强制断开该无线终端 30 秒（hostapd deauth）">✕ 踢下线</button>'
+				: '') +
 			(c.type === 'wifi'
 				? '<a class="zd-dact-link" href="' + L.url('admin/network/wireless') + '">无线设置 ›</a>'
 				: '<a class="zd-dact-link" href="' + L.url('admin/network/network') + '">接口设置 ›</a>') +
@@ -501,6 +504,39 @@ function createDrawer(hostEl, callbacks) {
 						msgEl.style.display = 'block';
 						msgEl.className = 'zd-wol-msg is-err';
 						msgEl.textContent = '✗ ' + ((err && err.message) || '发送失败');
+					}
+				});
+			});
+		}
+
+		var kickBtn = panel.querySelector('[data-dact="kick"]');
+		if (kickBtn) {
+			kickBtn.addEventListener('click', function() {
+				if (!callbacks || !callbacks.onKickClient) return;
+				var iface = kickBtn.getAttribute('data-kick-iface') || '';
+				var msgEl = panel.querySelector('[data-zd-wol-msg]');
+				kickBtn.disabled = true;
+				kickBtn.textContent = '断开中…';
+				callbacks.onKickClient(state.id, iface).then(function(res) {
+					kickBtn.disabled = false;
+					kickBtn.textContent = '✕ 踢下线';
+					if (msgEl) {
+						msgEl.style.display = 'block';
+						if (res && res.ok) {
+							msgEl.className = 'zd-wol-msg is-ok';
+							msgEl.textContent = '✓ 已强制断开 ' + state.id.toUpperCase() + '（30 秒内拒绝重连）';
+						} else {
+							msgEl.className = 'zd-wol-msg is-err';
+							msgEl.textContent = '✗ ' + ((res && (res.message || res.error)) || '断开失败');
+						}
+					}
+				}, function(err) {
+					kickBtn.disabled = false;
+					kickBtn.textContent = '✕ 踢下线';
+					if (msgEl) {
+						msgEl.style.display = 'block';
+						msgEl.className = 'zd-wol-msg is-err';
+						msgEl.textContent = '✗ ' + ((err && err.message) || '断开失败');
 					}
 				});
 			});

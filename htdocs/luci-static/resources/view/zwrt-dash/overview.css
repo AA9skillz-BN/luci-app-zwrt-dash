@@ -2292,3 +2292,58 @@ html[data-density="compact"] .zd-panel {
 html[data-density="compact"] .zd-bento-mid {
 	gap: 10px;
 }
+
+/* ==================== v2.2: Quick-Control Ecosystem Pill Strip & Kick Action ==================== */
+.zd-quick-eco {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 8px;
+}
+
+.zd-qeco-pill {
+	display: inline-flex;
+	align-items: center;
+	gap: 7px;
+	padding: 7px 12px;
+	border-radius: 999px;
+	background: var(--zd-card);
+	border: 1px solid var(--zd-line);
+	color: var(--zd-fg);
+	text-decoration: none;
+	font-size: 12.5px;
+	transition: border-color 0.16s ease, background-color 0.16s ease, transform 0.14s ease;
+}
+
+.zd-qeco-pill:hover {
+	border-color: var(--zd-brand);
+	background: var(--zd-card-hover, var(--zd-sub));
+	transform: translateY(-1px);
+	text-decoration: none;
+}
+
+.zd-qeco-k {
+	color: var(--zd-muted);
+	font-weight: 600;
+}
+
+.zd-qeco-v {
+	color: var(--zd-fg);
+	font-weight: 650;
+	font-variant-numeric: tabular-nums;
+}
+
+.zd-qeco-arr {
+	color: var(--zd-muted);
+	font-size: 13px;
+}
+
+.zd-dact-btn.is-danger {
+	color: var(--zd-bad);
+	border-color: color-mix(in srgb, var(--zd-bad) 36%, transparent);
+}
+
+.zd-dact-btn.is-danger:hover {
+	background: color-mix(in srgb, var(--zd-bad) 12%, transparent);
+	border-color: var(--zd-bad);
+}

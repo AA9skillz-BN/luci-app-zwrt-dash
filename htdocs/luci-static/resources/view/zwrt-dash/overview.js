@@ -47,6 +47,13 @@ var callWol = rpc.declare({
 	expect: {}
 });
 
+var callKickClient = rpc.declare({
+	object: 'luci.zwrt_dash',
+	method: 'kick_client',
+	params: [ 'mac', 'iface' ],
+	expect: {}
+});
+
 var PREF_STORAGE_KEY = 'zwrt.dash.prefs.v2';
 var SNAP_STORAGE_KEY = 'zwrt.dash.snapshot.v2';
 var SNAP_TTL_MS = 180000;
@@ -177,6 +184,8 @@ return view.extend({
 			'<div class="zd-topo-host" data-zd="topo-host"></div>' +
 			'</section>' +
 
+			'<section class="zd-quick-eco" data-zd="quick-eco"></section>' +
+
 			'<section class="zd-bento-mid">' +
 			'<div class="zd-panel zd-chart-panel">' +
 			'<div class="zd-card-head">' +
@@ -218,6 +227,18 @@ return view.extend({
 			},
 			onWol: function(mac) {
 				return callWol(mac, 'br-lan');
+			},
+			onKickClient: function(mac, iface) {
+				return callKickClient(mac, iface).then(function(res) {
+					if (res && res.ok) {
+						setTimeout(function() {
+							callSummary().then(function(fresh) {
+								if (fresh && fresh.system) applyData(fresh);
+							}).catch(function() {});
+						}, 800);
+					}
+					return res;
+				});
 			}
 		});
 
@@ -461,7 +482,7 @@ return view.extend({
 					'</div>' +
 					'<div class="zd-rcard-foot">' +
 					'<span class="zd-muted-tiny">USB ' + zfmt.escHtml(fm.usb_speed ? (fm.usb_speed + 'M') : '--') + (fm.ipv4 ? (' · ' + fm.ipv4) : '') + '</span>' +
-					'<a class="zd-foot-link" href="' + L.url('admin/network/fm350') + '">5G 设置 ›</a>' +
+					'<a class="zd-foot-link" href="' + L.url('admin/modem/fm350/overview') + '">5G 设置 ›</a>' +
 					'</div>' +
 					'</article>';
 			}
@@ -622,6 +643,75 @@ return view.extend({
 			}
 		}
 
+		function renderQuickEcoStrip(data) {
+			var host = root.querySelector('[data-zd="quick-eco"]');
+			if (!host) return;
+			var caps = data.capabilities || {};
+			var sv = data.services || {};
+			var fm = data.fm350 || {};
+			var th = data.thermal || {};
+			var pills = [];
+
+			if (caps.openbox) {
+				pills.push({
+					label: 'Open-Box',
+					val: sv.openbox ? (sv.openbox_tun ? '运行中 · TUN' : '运行中') : '未运行',
+					tone: sv.openbox ? 'ok' : 'muted',
+					href: L.url('admin/services/openbox')
+				});
+			}
+			if (fm.present) {
+				var sig = (fm.band ? (fm.band + ' · ') : '') + (fm.rsrp != null ? (fm.rsrp + ' dBm') : (fm.online ? '在线' : '离线'));
+				pills.push({
+					label: 'FM350 5G',
+					val: sig,
+					tone: fm.online ? 'ok' : 'warn',
+					href: L.url('admin/modem/fm350/overview')
+				});
+			}
+			if (caps.turboacc) {
+				var fpOn = sv.fastpath && sv.fastpath !== 'disabled';
+				pills.push({
+					label: 'TurboACC',
+					val: zfmt.fmtFastpath(sv) + ' · ' + String(sv.tcpcca || 'cubic').toUpperCase(),
+					tone: fpOn ? 'ok' : 'muted',
+					href: L.url(caps.turboacc_path)
+				});
+			}
+			if (caps.fan) {
+				var fVal = (th.cpu_c != null ? (Math.round(th.cpu_c) + '°C · ') : '') +
+					(th.fan_pct != null ? ('PWM ' + th.fan_pct + '%') : (th.fan_mode_cn || '智能'));
+				pills.push({
+					label: '温控风扇',
+					val: fVal,
+					tone: th.fan_daemon ? 'ok' : 'warn',
+					href: L.url(caps.fan_path)
+				});
+			}
+			if (caps.ota) {
+				pills.push({
+					label: 'ZWRT OTA',
+					val: '固件与组件更新',
+					tone: 'info',
+					href: L.url(caps.ota_path)
+				});
+			}
+
+			if (!pills.length) {
+				host.style.display = 'none';
+				return;
+			}
+			host.style.display = 'flex';
+			host.innerHTML = pills.map(function(p) {
+				return '<a class="zd-qeco-pill" href="' + p.href + '">' +
+					'<i class="zd-edot is-' + p.tone + '"></i>' +
+					'<span class="zd-qeco-k">' + zfmt.escHtml(p.label) + '</span>' +
+					'<strong class="zd-qeco-v">' + zfmt.escHtml(p.val) + '</strong>' +
+					'<span class="zd-qeco-arr">›</span>' +
+					'</a>';
+			}).join('');
+		}
+
 		function renderAll(data, derived) {
 			if (!data || !derived) return;
 			var health = derived.health;
@@ -655,6 +745,7 @@ return view.extend({
 				imgUrl: imgUrl
 			});
 			bindTopologyClicks();
+			renderQuickEcoStrip(data);
 			renderCharts(data, derived);
 			renderMidRight(data, derived);
 			clientTable.update(derived.clients, prefs.unit);
