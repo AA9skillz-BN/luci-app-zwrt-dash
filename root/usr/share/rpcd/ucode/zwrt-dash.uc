@@ -1536,8 +1536,27 @@ const methods = {
 			for (let p in ports)
 				p.clients_count = wiredPerPort[p.dev] || 0;
 
+			// Zero-fork read of cached OTA firmware/plugin update flags
+			let ota_fw_update = false;
+			let ota_hot_updates = 0;
+			if (has_ota) {
+				let chk_raw = readfile(sp('/tmp/zwrt-ota-check.json'));
+				if (chk_raw) {
+					let chk = null;
+					try { chk = json(chk_raw); } catch (e) {}
+					if (chk && chk.update) ota_fw_update = true;
+				}
+				let hot_raw = readfile(sp('/tmp/zwrt-ota-hotlist-cache.json'));
+				if (hot_raw) {
+					let hot = null;
+					try { hot = json(hot_raw); } catch (e) {}
+					if (hot && hot.data && hot.data.updates_count != null)
+						ota_hot_updates = int(hot.data.updates_count);
+				}
+			}
+
 			return {
-				version: '2.1.0',
+				version: '2.3.0',
 				ts: time(),
 				capabilities: {
 					modem: has_modem,
@@ -1551,6 +1570,10 @@ const methods = {
 					openclash: has_openclash,
 					zwrt_theme: has_zwrt_theme,
 					wireless: length(wifiData.radios) > 0
+				},
+				ota: {
+					firmware_update: ota_fw_update,
+					hot_updates: ota_hot_updates
 				},
 				system: {
 					hostname: trimStr(readfile(sp('/proc/sys/kernel/hostname'))) || 'ZWRT',

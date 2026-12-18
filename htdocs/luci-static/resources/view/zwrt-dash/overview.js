@@ -661,11 +661,14 @@ return view.extend({
 				});
 			}
 			if (fm.present) {
-				var sig = (fm.band ? (fm.band + ' · ') : '') + (fm.rsrp != null ? (fm.rsrp + ' dBm') : (fm.online ? '在线' : '离线'));
+				var sinrNum = (fm.sinr != null && isFinite(Number(fm.sinr))) ? Number(fm.sinr) : null;
+				var lowSinr = (sinrNum != null && sinrNum < 5);
+				var sigMetric = sinrNum != null ? (sinrNum + ' dB') : (fm.rsrp != null ? (fm.rsrp + ' dBm') : (fm.online ? '在线' : '离线'));
+				var sig = (lowSinr ? '⚠ ' : '') + (fm.band ? (fm.band + ' · ') : '') + sigMetric;
 				pills.push({
 					label: 'FM350 5G',
 					val: sig,
-					tone: fm.online ? 'ok' : 'warn',
+					tone: !fm.online ? 'bad' : (lowSinr ? 'bad' : 'ok'),
 					href: L.url('admin/modem/fm350/overview')
 				});
 			}
@@ -679,20 +682,26 @@ return view.extend({
 				});
 			}
 			if (caps.fan) {
-				var fVal = (th.cpu_c != null ? (Math.round(th.cpu_c) + '°C · ') : '') +
-					(th.fan_pct != null ? ('PWM ' + th.fan_pct + '%') : (th.fan_mode_cn || '智能'));
+				var fVal = !th.fan_daemon
+					? '⚠ 守护未运行'
+					: ((th.cpu_c != null ? (Math.round(th.cpu_c) + '°C · ') : '') +
+						(th.fan_pct != null ? ('PWM ' + th.fan_pct + '%') : (th.fan_mode_cn || '智能')));
 				pills.push({
 					label: '温控风扇',
 					val: fVal,
-					tone: th.fan_daemon ? 'ok' : 'warn',
+					tone: th.fan_daemon ? 'ok' : 'bad',
 					href: L.url(caps.fan_path)
 				});
 			}
 			if (caps.ota) {
+				var ota = data.ota || {};
+				var otaBadge = ota.firmware_update
+					? '固件可更新'
+					: (ota.hot_updates > 0 ? ('+' + ota.hot_updates + ' 组件可更新') : '已是最新');
 				pills.push({
 					label: 'ZWRT OTA',
-					val: '固件与组件更新',
-					tone: 'info',
+					val: otaBadge,
+					tone: (ota.firmware_update || ota.hot_updates > 0) ? 'warn' : 'info',
 					href: L.url(caps.ota_path)
 				});
 			}
@@ -793,6 +802,12 @@ return view.extend({
 
 		var probeBtn = root.querySelector('[data-act="net-probe"]');
 		var probeBar = root.querySelector('[data-zd="probe-bar"]');
+		var PROBE_HIST_KEY = 'zwrt_dash_probe_hist_v1';
+		var probeHist = [];
+		try {
+			var savedHist = sessionStorage.getItem(PROBE_HIST_KEY);
+			if (savedHist) probeHist = JSON.parse(savedHist) || [];
+		} catch (e) {}
 		if (probeBtn && probeBar) {
 			probeBtn.addEventListener('click', function() {
 				probeBtn.disabled = true;
@@ -806,6 +821,27 @@ return view.extend({
 					if (!targets.length) {
 						probeBar.innerHTML = '<span class="zd-probe-title">延迟体检失败</span><button type="button" class="zd-probe-close" data-act="close-probe">✕</button>';
 					} else {
+						var primaryOk = null;
+						for (var ti = 0; ti < targets.length; ti++) {
+							if (targets[ti].ok && isFinite(Number(targets[ti].avg_ms))) {
+								primaryOk = Number(targets[ti].avg_ms);
+								break;
+							}
+						}
+						if (primaryOk != null) {
+							probeHist.push(Math.round(primaryOk * 10) / 10);
+							if (probeHist.length > 20) probeHist = probeHist.slice(-20);
+							try { sessionStorage.setItem(PROBE_HIST_KEY, JSON.stringify(probeHist)); } catch (e) {}
+						}
+						var sparkHtml = '';
+						if (probeHist.length >= 2) {
+							var pMin = Math.min.apply(null, probeHist);
+							var pMax = Math.max.apply(null, probeHist);
+							var jitter = Math.round((pMax - pMin) * 10) / 10;
+							sparkHtml = '<span class="zd-probe-spark" title="近 ' + probeHist.length + ' 次出口延迟趋势（最小 ' + pMin + 'ms / 最大 ' + pMax + 'ms）">' +
+								zcharts.renderKpiSparkline(probeHist, jitter > 50 ? 'var(--zd-warn)' : 'var(--zd-dl)') +
+								'<span class="zd-probe-jitter">抖动 ' + jitter + 'ms</span></span>';
+						}
 						var items = targets.map(function(t) {
 							var tone = !t.ok ? 'bad' : (t.avg_ms < 30 ? 'ok' : (t.avg_ms < 90 ? 'warn' : 'bad'));
 							var val = t.ok ? (t.avg_ms.toFixed(1) + ' ms') : '超时';
@@ -817,7 +853,7 @@ return view.extend({
 								'<strong class="zd-probe-val">' + zfmt.escHtml(val + loss) + '</strong>' +
 								'</span>';
 						}).join('');
-						probeBar.innerHTML = '<span class="zd-probe-title">网络延迟体检</span><div class="zd-probe-items">' + items + '</div><button type="button" class="zd-probe-close" data-act="close-probe" aria-label="关闭体检条">✕</button>';
+						probeBar.innerHTML = '<span class="zd-probe-title">网络延迟体检</span><div class="zd-probe-items">' + items + sparkHtml + '</div><button type="button" class="zd-probe-close" data-act="close-probe" aria-label="关闭体检条">✕</button>';
 					}
 					var closeBtn = probeBar.querySelector('[data-act="close-probe"]');
 					if (closeBtn) {

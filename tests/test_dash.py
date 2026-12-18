@@ -29,7 +29,12 @@ class ZwrtDashTests(unittest.TestCase):
     def test_package_layout_makefile_menu_acl_and_assets(self):
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         self.assertIn("PKG_NAME:=luci-app-zwrt-dash", makefile)
-        self.assertIn("PKG_VERSION:=2.2.1", makefile)
+        self.assertIn("PKG_VERSION:=2.3.0", makefile)
+        # Guard against ucode regex NUL syntax error on newer ImmortalWrt ucode
+        for uc_path in (ROOT / "root").rglob("*.uc"):
+            uc_text = uc_path.read_text(encoding="utf-8")
+            self.assertNotIn("/\\x00/", uc_text)
+            self.assertNotIn("/\\x00/g", uc_text)
         self.assertIn("CONFLICTS:=luci-app-ap3000m-dash", makefile)
         self.assertIn("PKGARCH:=all", makefile)
         self.assertNotIn("$$f", makefile, "Must not use shell $$var loops inside OpenWrt BuildPackage install")
