@@ -425,7 +425,9 @@ print(sprintf('%J\\n', {{ summary: out, bad, good, pref, probe, wolBad, wolOk }}
             self.assertEqual(res_ap.returncode, 0, res_ap.stderr + res_ap.stdout)
             bundle = json.loads(res_ap.stdout)
             data = bundle["summary"]
-            self.assertEqual(data["version"], "2.1.0")
+            self.assertEqual(data["version"], "2.3.0")
+            self.assertIn("ota", data)
+            self.assertIsInstance(data["ota"], dict)
             self.assertEqual(data["system"]["board_name"], "airpi,ap3000m")
             self.assertEqual(data["system"]["cpu"]["cores"], 2)
             self.assertEqual(data["uplink"]["primary"], "fm350")
