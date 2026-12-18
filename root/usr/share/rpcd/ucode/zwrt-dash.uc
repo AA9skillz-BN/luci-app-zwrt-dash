@@ -1448,7 +1448,7 @@ function readBoardModel() {
 		readfile(sp('/proc/device-tree/model')) ||
 		readfile(sp('/sys/class/dmi/id/product_name')) ||
 		''
-	), /\x00/g, '');
+	), "\x00", '');
 	return m || 'ZWRT Router';
 }
 
@@ -1465,7 +1465,7 @@ const methods = {
 	summary: {
 		call: function() {
 			let u = cursor();
-			let board_name = replace(trimStr(readfile(sp('/tmp/sysinfo/board_name')) || ''), /\x00/g, '');
+			let board_name = replace(trimStr(readfile(sp('/tmp/sysinfo/board_name')) || ''), "\x00", '');
 			let model = readBoardModel();
 			let has_modem = access(sp('/usr/sbin/fm350d'), 'x') != null || access(sp('/usr/bin/fm350d'), 'x') != null;
 			let has_zwrt_fan = access(sp('/usr/share/luci/menu.d/luci-app-zwrt-fancontrol.json')) != null || access(sp('/usr/bin/zwrt-fanctl'), 'x') != null;
