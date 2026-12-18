@@ -45,6 +45,7 @@ function createClientTable(container, callbacks) {
 			if (state.filter === 'wifi' && c.type !== 'wifi') return false;
 			if (state.filter === 'wired' && c.type === 'wifi') return false;
 			if (state.filter === 'weak' && !(c.type === 'wifi' && c.signal_dbm != null && c.signal_dbm < -75)) return false;
+			if (state.filter === 'blocked' && !c.blocked) return false;
 			if (state.ssidFilter && c.ssid !== state.ssidFilter) return false;
 			if (q) {
 				var hay = [
@@ -86,6 +87,9 @@ function createClientTable(container, callbacks) {
 			if (state.sortKey === 'live') {
 				return (a._rateTotal - b._rateTotal) * dir;
 			}
+			if (state.sortKey === 'conns') {
+				return (Number(a.conns || 0) - Number(b.conns || 0)) * dir;
+			}
 			if (state.sortKey === 'exp') {
 				return (a._exp.score - b._exp.score) * dir;
 			}
@@ -121,6 +125,7 @@ function createClientTable(container, callbacks) {
 			'<th data-sort="network">接入网络</th>' +
 			'<th data-sort="rate">协商速率</th>' +
 			'<th data-sort="live">实时吞吐</th>' +
+			'<th data-sort="conns">连接数</th>' +
 			'<th data-sort="exp">体验评分</th>' +
 			'</tr></thead>' +
 			'<tbody data-cl="tbody"></tbody>' +
@@ -167,6 +172,7 @@ function createClientTable(container, callbacks) {
 		var wifiCnt = state.clients.filter(function(c) { return c.type === 'wifi'; }).length;
 		var wiredCnt = allCnt - wifiCnt;
 		var weakCnt = state.clients.filter(function(c) { return c.type === 'wifi' && c.signal_dbm != null && c.signal_dbm < -75; }).length;
+		var blockedCnt = state.clients.filter(function(c) { return !!c.blocked; }).length;
 
 		var tabs = [
 			{ id: 'all', label: '全部', cnt: allCnt },
@@ -175,6 +181,8 @@ function createClientTable(container, callbacks) {
 		];
 		if (weakCnt > 0 || state.filter === 'weak')
 			tabs.push({ id: 'weak', label: '弱信号', cnt: weakCnt, warn: weakCnt > 0 });
+		if (blockedCnt > 0 || state.filter === 'blocked')
+			tabs.push({ id: 'blocked', label: '已暂停', cnt: blockedCnt, warn: blockedCnt > 0 });
 
 		var html = '';
 		for (var i = 0; i < tabs.length; i++) {
@@ -224,7 +232,7 @@ function createClientTable(container, callbacks) {
 		if (cntEl) cntEl.textContent = rows.length + ' / ' + state.clients.length;
 
 		if (!rows.length) {
-			tbody.innerHTML = '<tr class="zd-cl-empty"><td colspan="6">没有符合当前筛选条件的在线终端</td></tr>';
+			tbody.innerHTML = '<tr class="zd-cl-empty"><td colspan="7">没有符合当前筛选条件的在线终端</td></tr>';
 			return;
 		}
 
@@ -246,7 +254,9 @@ function createClientTable(container, callbacks) {
 				'<div class="zd-cl-dev">' +
 				'<span class="zd-cl-avatar ' + (c.type === 'wifi' ? 'is-wifi' : 'is-wired') + '">' + zfmt.deviceIconSvg(c._icon) + '</span>' +
 				'<div class="zd-cl-dev-txt">' +
-				'<div class="zd-cl-name">' + zfmt.escHtml(id.name) + (c.ip ? '<span class="zd-cl-ip">' + zfmt.escHtml(c.ip) + '</span>' : '') + '</div>' +
+				'<div class="zd-cl-name">' + zfmt.escHtml(id.name) +
+				(c.blocked ? '<span class="zd-blocked-badge">已暂停</span>' : '') +
+				(c.ip ? '<span class="zd-cl-ip">' + zfmt.escHtml(c.ip) + '</span>' : '') + '</div>' +
 				'<div class="zd-cl-meta">' +
 				(c.type === 'wifi' ? '<span class="zd-gen-badge zd-' + genCls + '">' + zfmt.escHtml(c.generation) + '</span>' : '<span class="zd-gen-badge zd-gw">有线</span>') +
 				(id.source === '备注' ? '<span class="zd-src-mini">备注</span>' : '') +
@@ -283,6 +293,11 @@ function createClientTable(container, callbacks) {
 				  '<div class="zd-cl-live-sub">↓ ' + zfmt.escHtml(zfmt.fmtRate(c._rateDown, state.unit)) + ' · ↑ ' + zfmt.escHtml(zfmt.fmtRate(c._rateUp, state.unit)) + '</div></div>'
 				: '<div class="zd-cl-live is-idle"><div class="zd-cl-live-v">空闲</div><div class="zd-cl-live-bar"><i></i></div></div>';
 
+			// Active conntrack connections column
+			var connsNum = Number(c.conns || 0);
+			var connTone = connsNum >= 400 ? 'bad' : (connsNum >= 150 ? 'warn' : (connsNum > 0 ? 'ok' : 'idle'));
+			var connCell = '<div class="zd-cl-conns is-' + connTone + '">' + (connsNum > 0 ? (connsNum + ' <span>条</span>') : '0') + '</div>';
+
 			// Experience score column
 			var expCell = '' +
 				'<div class="zd-cl-exp">' +
@@ -290,12 +305,13 @@ function createClientTable(container, callbacks) {
 				'<div class="zd-cl-exp-txt"><div class="zd-cl-exp-lbl">' + zfmt.escHtml(exp.label) + '</div><div class="zd-cl-exp-sub">' + zfmt.escHtml(exp.reason) + '</div></div>' +
 				'</div>';
 
-			html += '<tr class="' + (c.mac === state.selectedMac ? 'is-selected' : '') + '" data-client-mac="' + zfmt.escHtml(c.mac) + '">' +
+			html += '<tr class="' + (c.mac === state.selectedMac ? 'is-selected' : '') + (c.blocked ? ' is-blocked' : '') + '" data-client-mac="' + zfmt.escHtml(c.mac) + '">' +
 				'<td data-label="设备">' + devCell + '</td>' +
 				'<td data-label="信号">' + sigCell + '</td>' +
 				'<td data-label="接入网络">' + netCell + '</td>' +
 				'<td data-label="协商速率">' + rateCell + '</td>' +
 				'<td data-label="实时吞吐">' + liveCell + '</td>' +
+				'<td data-label="连接数">' + connCell + '</td>' +
 				'<td data-label="体验评分">' + expCell + '</td>' +
 				'</tr>';
 		}

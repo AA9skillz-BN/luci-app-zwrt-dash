@@ -2370,3 +2370,49 @@ html[data-density="compact"] .zd-bento-mid {
 	color: var(--zd-muted);
 	white-space: nowrap;
 }
+
+/* v2.4.0: Per-Client Conntrack Counter & Pause/Block Internet Badge */
+.zd-blocked-badge {
+	display: inline-flex;
+	align-items: center;
+	padding: 1px 6px;
+	border-radius: 4px;
+	font-size: 10px;
+	font-weight: 700;
+	background: rgba(239, 68, 68, 0.16);
+	color: var(--zd-bad);
+}
+
+.zd-cl-table tbody tr.is-blocked {
+	opacity: 0.78;
+}
+
+.zd-cl-conns {
+	font-family: var(--zd-mono);
+	font-size: 12px;
+	font-weight: 650;
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+}
+
+.zd-cl-conns span {
+	font-family: var(--zd-font);
+	font-size: 10.5px;
+	font-weight: 500;
+	color: var(--zd-muted);
+}
+
+.zd-cl-conns.is-idle { color: var(--zd-muted); font-weight: 400; }
+.zd-cl-conns.is-ok { color: var(--zd-text); }
+.zd-cl-conns.is-warn { color: var(--zd-warn); }
+.zd-cl-conns.is-bad { color: var(--zd-bad); }
+
+.zd-dact-btn.is-ok {
+	color: var(--zd-ok);
+	border-color: color-mix(in srgb, var(--zd-ok) 36%, transparent);
+}
+
+.zd-dact-btn.is-ok:hover {
+	background: color-mix(in srgb, var(--zd-ok) 12%, transparent);
+	border-color: var(--zd-ok);
+}

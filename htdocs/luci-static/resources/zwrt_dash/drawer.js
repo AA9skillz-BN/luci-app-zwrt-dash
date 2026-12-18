@@ -126,10 +126,11 @@ function createDrawer(hostEl, callbacks) {
 
 		html += '<div class="zd-drawer-body">';
 
-		// Action row: Rename + WoL + Wi-Fi Kick + Settings link
+		// Action row: Rename + WoL + Pause/Resume Internet + Wi-Fi Kick + Settings link
 		html += '<div class="zd-dact-bar">' +
 			'<button type="button" class="zd-dact-btn" data-dact="toggle-rename">✎ 备注与图标</button>' +
 			'<button type="button" class="zd-dact-btn" data-dact="wol" title="向该设备发送 Wake-on-LAN 唤醒魔术包">⚡ 唤醒 (WoL)</button>' +
+			'<button type="button" class="zd-dact-btn ' + (c.blocked ? 'is-ok' : 'is-danger') + '" data-dact="block-toggle" data-blocked="' + (c.blocked ? '1' : '0') + '" title="' + (c.blocked ? '解除该设备的 MAC 联网拦截规则' : '通过防火墙规则暂停该设备访问公网（有线与无线均生效）') + '">' + (c.blocked ? '▶ 恢复上网' : '⏸ 暂停上网') + '</button>' +
 			((c.type === 'wifi' && c.iface)
 				? '<button type="button" class="zd-dact-btn is-danger" data-dact="kick" data-kick-iface="' + zfmt.escHtml(c.iface) + '" title="强制断开该无线终端 30 秒（hostapd deauth）">✕ 踢下线</button>'
 				: '') +
@@ -222,6 +223,8 @@ function createDrawer(hostEl, callbacks) {
 		// Connection section
 		html += '<div class="zd-dsec-title">连接信息</div><div class="zd-dsec">';
 		html += specRow('IPv4 地址', c.ip || '--');
+		html += specRow('活跃连接数 (Conntrack)', (c.conns || 0) + ' 条', (c.conns || 0) >= 300 ? 'warn' : '');
+		html += specRow('上网状态', c.blocked ? '已暂停上网 (fw4 MAC 拦截)' : '正常放行', c.blocked ? 'bad' : 'ok');
 		if (c.type === 'wifi') {
 			html += specRow('接入 SSID', (c.ssid || '--') + ' (' + (c.band || 'Wi-Fi') + ')');
 			html += specRow('射频接口', (c.radio || '--') + (c.ifname ? ' · ' + c.ifname : ''));
@@ -291,6 +294,10 @@ function createDrawer(hostEl, callbacks) {
 		html += specRow('内存使用', zfmt.fmtBytes((mem.used_kb || 0) * 1024) + ' / ' + zfmt.fmtBytes((mem.total_kb || 0) * 1024) + ' (' + (mem.used_pct || 0) + '%)');
 		html += specRow('存储 (' + (disk.mount || '/') + ')', zfmt.fmtBytes((disk.used_kb || 0) * 1024) + ' / ' + zfmt.fmtBytes((disk.total_kb || 0) * 1024) + ' (' + (disk.used_pct || 0) + '%)');
 		html += specRow('TurboACC / TCP', zfmt.fmtFastpath(sv) + ' · ' + String(sv.tcpcca || 'cubic').toUpperCase());
+		if (data.conntrack && data.conntrack.max > 0) {
+			var ctPct = Math.round((Number(data.conntrack.count || 0) / Number(data.conntrack.max)) * 100);
+			html += specRow('连接跟踪 (Conntrack)', (data.conntrack.count || 0) + ' / ' + data.conntrack.max + ' (' + ctPct + '%)', ctPct >= 80 ? 'warn' : 'ok');
+		}
 		html += specRow('内核 / 架构', (sys.kernel || '--') + ' · ' + (sys.arch || '--'));
 		if (sys.build_tag)
 			html += specRow('固件构建标签', sys.build_tag);
@@ -504,6 +511,41 @@ function createDrawer(hostEl, callbacks) {
 						msgEl.style.display = 'block';
 						msgEl.className = 'zd-wol-msg is-err';
 						msgEl.textContent = '✗ ' + ((err && err.message) || '发送失败');
+					}
+				});
+			});
+		}
+
+		var blockBtn = panel.querySelector('[data-dact="block-toggle"]');
+		if (blockBtn) {
+			blockBtn.addEventListener('click', function() {
+				if (!callbacks || !callbacks.onBlockClient) return;
+				var currentlyBlocked = blockBtn.getAttribute('data-blocked') === '1';
+				var wantBlock = !currentlyBlocked;
+				var msgEl = panel.querySelector('[data-zd-wol-msg]');
+				blockBtn.disabled = true;
+				blockBtn.textContent = wantBlock ? '暂停中…' : '恢复中…';
+				callbacks.onBlockClient(state.id, wantBlock).then(function(res) {
+					blockBtn.disabled = false;
+					if (msgEl) {
+						msgEl.style.display = 'block';
+						if (res && res.ok) {
+							msgEl.className = 'zd-wol-msg is-ok';
+							msgEl.textContent = wantBlock
+								? ('✓ 已暂停 ' + state.id.toUpperCase() + ' 上网（防火墙规则热生效）')
+								: ('✓ 已恢复 ' + state.id.toUpperCase() + ' 正常上网');
+						} else {
+							msgEl.className = 'zd-wol-msg is-err';
+							msgEl.textContent = '✗ ' + ((res && (res.message || res.error)) || '操作失败');
+						}
+					}
+				}, function(err) {
+					blockBtn.disabled = false;
+					blockBtn.textContent = currentlyBlocked ? '▶ 恢复上网' : '⏸ 暂停上网';
+					if (msgEl) {
+						msgEl.style.display = 'block';
+						msgEl.className = 'zd-wol-msg is-err';
+						msgEl.textContent = '✗ ' + ((err && err.message) || '操作失败');
 					}
 				});
 			});

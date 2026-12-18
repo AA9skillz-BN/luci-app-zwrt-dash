@@ -29,7 +29,7 @@ class ZwrtDashTests(unittest.TestCase):
     def test_package_layout_makefile_menu_acl_and_assets(self):
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         self.assertIn("PKG_NAME:=luci-app-zwrt-dash", makefile)
-        self.assertIn("PKG_VERSION:=2.3.0", makefile)
+        self.assertIn("PKG_VERSION:=2.4.0", makefile)
         # Guard against ucode regex NUL syntax error on newer ImmortalWrt ucode
         for uc_path in (ROOT / "root").rglob("*.uc"):
             uc_text = uc_path.read_text(encoding="utf-8")
@@ -75,9 +75,11 @@ class ZwrtDashTests(unittest.TestCase):
         ubus_read = acl["luci-app-zwrt-dash"]["read"]["ubus"]
         ubus_write = acl["luci-app-zwrt-dash"]["write"]["ubus"]
         self.assertIn("summary", ubus_read["luci.zwrt_dash"])
+        self.assertIn("ip_check", ubus_read["luci.zwrt_dash"])
         self.assertIn("summary", ubus_read["luci.ap3000m_dash"])
         self.assertIn("set_alias", ubus_write["luci.zwrt_dash"])
         self.assertIn("save_prefs", ubus_write["luci.zwrt_dash"])
+        self.assertIn("block_client", ubus_write["luci.zwrt_dash"])
 
         sh = subprocess.run(["sh", "-n", str(ROOT / "root/etc/uci-defaults/95-zwrt-dash")], capture_output=True, text=True)
         self.assertEqual(sh.returncode, 0, sh.stderr)
@@ -297,6 +299,13 @@ export function cursor() {
                     "proc/sys/net/ipv4/tcp_congestion_control": "bbr\n",
                     "tmp/dhcp.leases": "1799999999 aa:bb:cc:dd:ee:01 192.168.10.50 MacBook *\n1799999999 00:11:32:aa:bb:cc 192.168.10.60 Synology-NAS *\n",
                     "proc/net/arp": "IP address HW type Flags HW address Mask Device\n192.168.10.50 0x1 0x2 aa:bb:cc:dd:ee:01 * br-lan\n192.168.10.60 0x1 0x2 00:11:32:aa:bb:cc * br-lan\n",
+                    "proc/sys/net/netfilter/nf_conntrack_count": "128\n",
+                    "proc/sys/net/netfilter/nf_conntrack_max": "16384\n",
+                    "proc/net/nf_conntrack": (
+                        "ipv4 2 tcp 6 432000 ESTABLISHED src=192.168.10.50 dst=1.1.1.1 sport=51234 dport=443\n"
+                        "ipv4 2 udp 17 30 src=192.168.10.50 dst=223.5.5.5 sport=53000 dport=53\n"
+                        "ipv4 2 tcp 6 120 ESTABLISHED src=192.168.10.60 dst=8.8.8.8 sport=41234 dport=443\n"
+                    ),
                     "sys/class/thermal/thermal_zone0/temp": "46500\n",
                     "sys/class/thermal/thermal_zone0/type": "cpu_thermal\n",
                     "usr/share/luci/menu.d/luci-app-zwrt-ota.json": "{}\n",
@@ -410,7 +419,12 @@ let pref = mod['luci.zwrt_dash'].save_prefs.call({{ args: {{ unit: 'bytes', comp
 let probe = mod['luci.zwrt_dash'].net_probe.call();
 let wolBad = mod['luci.zwrt_dash'].wol.call({{ args: {{ mac: 'bad-mac', iface: 'br-lan' }} }});
 let wolOk = mod['luci.zwrt_dash'].wol.call({{ args: {{ mac: '00:11:32:aa:bb:cc', iface: 'br-lan' }} }});
-print(sprintf('%J\\n', {{ summary: out, bad, good, pref, probe, wolBad, wolOk }}));
+let ipChk = mod['luci.zwrt_dash'].ip_check.call();
+let blkBad = mod['luci.zwrt_dash'].block_client.call({{ args: {{ mac: 'bad', block: true }} }});
+let blkOn = mod['luci.zwrt_dash'].block_client.call({{ args: {{ mac: '00:11:32:aa:bb:cc', block: true }} }});
+let afterBlk = mod['luci.zwrt_dash'].summary.call();
+let blkOff = mod['luci.zwrt_dash'].block_client.call({{ args: {{ mac: '00:11:32:aa:bb:cc', block: false }} }});
+print(sprintf('%J\\n', {{ summary: out, bad, good, pref, probe, wolBad, wolOk, ipChk, blkBad, blkOn, afterBlk, blkOff }}));
 """,
                 encoding="utf-8",
             )
@@ -425,9 +439,11 @@ print(sprintf('%J\\n', {{ summary: out, bad, good, pref, probe, wolBad, wolOk }}
             self.assertEqual(res_ap.returncode, 0, res_ap.stderr + res_ap.stdout)
             bundle = json.loads(res_ap.stdout)
             data = bundle["summary"]
-            self.assertEqual(data["version"], "2.3.0")
+            self.assertEqual(data["version"], "2.4.0")
             self.assertIn("ota", data)
             self.assertIsInstance(data["ota"], dict)
+            self.assertEqual(data["conntrack"]["count"], 128)
+            self.assertEqual(data["conntrack"]["max"], 16384)
             self.assertEqual(data["system"]["board_name"], "airpi,ap3000m")
             self.assertEqual(data["system"]["cpu"]["cores"], 2)
             self.assertEqual(data["uplink"]["primary"], "fm350")
@@ -444,6 +460,18 @@ print(sprintf('%J\\n', {{ summary: out, bad, good, pref, probe, wolBad, wolOk }}
             self.assertEqual(by_mac["aa:bb:cc:dd:ee:01"]["generation"], "Wi-Fi 6")
             self.assertEqual(by_mac["00:11:32:aa:bb:cc"]["type"], "wired")
             self.assertEqual(by_mac["00:11:32:aa:bb:cc"]["port"], "eth0")
+            self.assertEqual(by_mac["aa:bb:cc:dd:ee:01"]["conns"], 2)
+            self.assertEqual(by_mac["00:11:32:aa:bb:cc"]["conns"], 1)
+            self.assertFalse(by_mac["00:11:32:aa:bb:cc"]["blocked"])
+            self.assertTrue(bundle["ipChk"]["ok"])
+            self.assertTrue(bundle["ipChk"]["split_active"])
+            self.assertFalse(bundle["blkBad"]["ok"])
+            self.assertTrue(bundle["blkOn"]["ok"])
+            self.assertTrue(bundle["blkOn"]["blocked"])
+            after_by_mac = {c["mac"]: c for c in bundle["afterBlk"]["clients"]}
+            self.assertTrue(after_by_mac["00:11:32:aa:bb:cc"]["blocked"])
+            self.assertTrue(bundle["blkOff"]["ok"])
+            self.assertFalse(bundle["blkOff"]["blocked"])
             self.assertFalse(bundle["bad"]["ok"])
             self.assertTrue(bundle["good"]["ok"])
             self.assertEqual(bundle["pref"]["prefs"]["unit"], "bytes")

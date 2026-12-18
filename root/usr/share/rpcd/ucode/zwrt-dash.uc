@@ -1,6 +1,6 @@
 'use strict';
 
-import { readfile, writefile, popen, access, lsdir, rename, unlink } from 'fs';
+import { readfile, writefile, open, popen, access, lsdir, rename, unlink } from 'fs';
 import { cursor } from 'uci';
 
 const SYSROOT = getenv('ZWRT_DASH_SYSROOT') || '';
@@ -1452,6 +1452,56 @@ function readBoardModel() {
 	return m || 'ZWRT Router';
 }
 
+function readConntrackStats() {
+	let count = int(trimStr(readfile(sp('/proc/sys/net/netfilter/nf_conntrack_count')) || '0'));
+	let max = int(trimStr(readfile(sp('/proc/sys/net/netfilter/nf_conntrack_max')) || '0'));
+	let per_ip = {};
+	let fp = open(sp('/proc/net/nf_conntrack'), 'r');
+	if (fp) {
+		let lines = 0;
+		let line;
+		while (lines < 8000 && (line = fp.read('line')) != null) {
+			lines++;
+			let p = index(line, 'src=');
+			if (p < 0)
+				continue;
+			let s = p + 4;
+			let e = index(line, ' ', s);
+			let ip = e > s ? substr(line, s, e - s) : trimStr(substr(line, s));
+			if (length(ip) > 0)
+				per_ip[ip] = (per_ip[ip] || 0) + 1;
+		}
+		fp.close();
+		if (count == 0 && lines > 0)
+			count = lines;
+	}
+	return { count, max, per_ip };
+}
+
+function readBlockedMacs(u) {
+	let blocked = {};
+	try {
+		u.foreach('firewall', 'rule', function(sec) {
+			if (!sec || sec.enabled == '0')
+				return;
+			let nm = '' + (sec.name || '');
+			if (index(nm, 'zwrt_dash_block_') != 0)
+				return;
+			let sm = sec.src_mac;
+			if (type(sm) == 'array') {
+				for (let m in sm) {
+					let lm = lc(trimStr(m));
+					if (length(lm) > 0) blocked[lm] = true;
+				}
+			} else if (type(sm) == 'string') {
+				let lm = lc(trimStr(sm));
+				if (length(lm) > 0) blocked[lm] = true;
+			}
+		});
+	} catch (e) {}
+	return blocked;
+}
+
 function ensureConfigFile() {
 	let cfgPath = sp('/etc/config/zwrt_dash');
 	if (access(cfgPath) == null) {
@@ -1526,10 +1576,14 @@ const methods = {
 			let netData = readDhcpAndArp();
 			let dashCfg = readDashConfig(u);
 			let unified = buildUnifiedClients(wifiData, fdbData, netData, dashCfg.aliases);
+			let ct = readConntrackStats();
+			let blockedMap = readBlockedMacs(u);
 
-			// Attach per-port wired client counts
+			// Attach per-client live conntrack counts, block flags & per-port wired client counts
 			let wiredPerPort = {};
 			for (let c in unified.clients) {
+				c.conns = (c.ip && ct.per_ip[c.ip]) ? ct.per_ip[c.ip] : 0;
+				c.blocked = !!blockedMap[c.mac];
 				if (c.type == 'wired' && c.port)
 					wiredPerPort[c.port] = (wiredPerPort[c.port] || 0) + 1;
 			}
@@ -1556,8 +1610,12 @@ const methods = {
 			}
 
 			return {
-				version: '2.3.0',
+				version: '2.4.0',
 				ts: time(),
+				conntrack: {
+					count: ct.count,
+					max: ct.max
+				},
 				capabilities: {
 					modem: has_modem,
 					fan: has_fan,
@@ -1853,6 +1911,102 @@ const methods = {
 			if (res != null)
 				return { ok: true, mac, iface, ban_secs: 30 };
 			return { ok: false, error: 'hostapd_kick_failed', message: '无法通知 hostapd 断开该终端（请确认接口在线）' };
+		}
+	},
+
+	block_client: {
+		args: {
+			mac: 'string',
+			block: true
+		},
+		call: function(req) {
+			let args = (req && req.args) || {};
+			let mac = lc(trimStr(args.mac || ''));
+			if (!match(mac, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/))
+				return { ok: false, error: 'invalid_mac' };
+
+			let doBlock = !!args.block;
+			let secId = 'zd_blk_' + replace(mac, /:/g, '');
+			let u = cursor();
+			if (doBlock) {
+				u.set('firewall', secId, 'rule');
+				u.set('firewall', secId, 'name', 'zwrt_dash_block_' + mac);
+				u.set('firewall', secId, 'src', 'lan');
+				u.set('firewall', secId, 'dest', 'wan');
+				u.set('firewall', secId, 'src_mac', mac);
+				u.set('firewall', secId, 'target', 'REJECT');
+				u.set('firewall', secId, 'enabled', '1');
+			} else {
+				u.delete('firewall', secId);
+			}
+			u.commit('firewall');
+
+			if (!SYSROOT)
+				runCmd('/etc/init.d/firewall reload >/dev/null 2>&1 &');
+
+			return {
+				ok: true,
+				mac,
+				blocked: doBlock,
+				method: SYSROOT ? 'mock' : 'fw4'
+			};
+		}
+	},
+
+	ip_check: {
+		call: function() {
+			if (SYSROOT) {
+				let mockRaw = readfile(sp('/tmp/zwrt-dash-mock/ip_check.json'));
+				if (mockRaw) {
+					try {
+						let parsed = json(mockRaw);
+						if (type(parsed) == 'object')
+							return parsed;
+					} catch (e) {}
+				}
+				return {
+					ok: true,
+					ts: time(),
+					direct: { ok: true, ip: '223.104.10.1' },
+					proxy: { ok: true, ip: '104.28.20.1' },
+					split_active: true
+				};
+			}
+
+			let fetchSh =
+				'fetch_ip() { ' +
+				'if command -v curl >/dev/null 2>&1; then ' +
+				'  curl -fsSL -4 --connect-timeout 3 --max-time 4 "$1" 2>/dev/null || curl -fsSL -4 --connect-timeout 3 --max-time 4 "$2" 2>/dev/null; ' +
+				'elif command -v uclient-fetch >/dev/null 2>&1; then ' +
+				'  uclient-fetch -qO- -T 4 "$1" 2>/dev/null || uclient-fetch -qO- -T 4 "$2" 2>/dev/null; ' +
+				'fi; ' +
+				'}; ' +
+				'(ip=$(fetch_ip "https://myip.ipip.net/s" "https://4.ipw.cn" | tr -d "\\r\\n "); printf "direct|%s\\n" "$ip") & ' +
+				'(ip=$(fetch_ip "https://api.ipify.org" "https://icanhazip.com" | tr -d "\\r\\n "); printf "proxy|%s\\n" "$ip") & ' +
+				'wait';
+
+			let out = runCmd(fetchSh);
+			let directIp = '';
+			let proxyIp = '';
+			for (let line in split(out, '\n')) {
+				let parts = split(trimStr(line), '|');
+				if (length(parts) >= 2) {
+					let ip = trimStr(parts[1]);
+					if (match(ip, /^[0-9a-fA-F:.]{7,45}$/)) {
+						if (parts[0] == 'direct') directIp = ip;
+						else if (parts[0] == 'proxy') proxyIp = ip;
+					}
+				}
+			}
+			let dOk = length(directIp) > 0;
+			let pOk = length(proxyIp) > 0;
+			return {
+				ok: dOk || pOk,
+				ts: time(),
+				direct: { ok: dOk, ip: directIp },
+				proxy: { ok: pOk, ip: proxyIp },
+				split_active: dOk && pOk && directIp != proxyIp
+			};
 		}
 	}
 };

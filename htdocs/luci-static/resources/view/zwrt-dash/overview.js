@@ -54,6 +54,19 @@ var callKickClient = rpc.declare({
 	expect: {}
 });
 
+var callBlockClient = rpc.declare({
+	object: 'luci.zwrt_dash',
+	method: 'block_client',
+	params: [ 'mac', 'block' ],
+	expect: {}
+});
+
+var callIpCheck = rpc.declare({
+	object: 'luci.zwrt_dash',
+	method: 'ip_check',
+	expect: {}
+});
+
 var PREF_STORAGE_KEY = 'zwrt.dash.prefs.v2';
 var SNAP_STORAGE_KEY = 'zwrt.dash.snapshot.v2';
 var SNAP_TTL_MS = 180000;
@@ -130,7 +143,7 @@ return view.extend({
 			var link = document.createElement('link');
 			link.id = 'zwrt-dash-css';
 			link.rel = 'stylesheet';
-			link.href = L.resource('view/zwrt-dash/overview.css') + '?v=2.1.0';
+			link.href = L.resource('view/zwrt-dash/overview.css') + '?v=2.4.0';
 			document.head.appendChild(link);
 		}
 
@@ -152,12 +165,13 @@ return view.extend({
 			'<div class="zd-orb is-ok" data-zd="orb"><span class="zd-orb-core"></span></div>' +
 			'<div class="zd-hero-copy">' +
 			'<h2 class="zd-hero-title" data-zd="headline">正在加载遥测…</h2>' +
-			'<div class="zd-hero-sub" data-zd="subtitle">ZWRT 硬件仪表盘 v2.1</div>' +
+			'<div class="zd-hero-sub" data-zd="subtitle">ZWRT 硬件仪表盘 v2.4</div>' +
 			'</div>' +
 			'</div>' +
 			'<div class="zd-hero-controls">' +
 			'<span class="zd-live-pill" data-zd="live-pill"><i class="zd-live-dot"></i><span>实时刷新</span></span>' +
 			'<button type="button" class="zd-ctrl-btn" data-act="net-probe" title="手动一键检测网关、国内 DNS 与国际出口延迟">延迟体检</button>' +
+			'<button type="button" class="zd-ctrl-btn" data-act="ip-check" title="按需一键检测国内直连与国际/代理出口 IP 分流状态">出口分流</button>' +
 			'<div class="zd-seg-ctrl" role="group" aria-label="速率单位">' +
 			'<button type="button" data-act="unit" data-val="bits">bps</button>' +
 			'<button type="button" data-act="unit" data-val="bytes">B/s</button>' +
@@ -236,6 +250,16 @@ return view.extend({
 								if (fresh && fresh.system) applyData(fresh);
 							}).catch(function() {});
 						}, 800);
+					}
+					return res;
+				});
+			},
+			onBlockClient: function(mac, block) {
+				return callBlockClient(mac, block).then(function(res) {
+					if (res && res.ok) {
+						callSummary().then(function(fresh) {
+							if (fresh && fresh.system) applyData(fresh);
+						}).catch(function() {});
 					}
 					return res;
 				});
@@ -865,6 +889,44 @@ return view.extend({
 					probeBtn.disabled = false;
 					probeBtn.textContent = '延迟体检';
 					probeBar.innerHTML = '<span class="zd-probe-title">无法执行延迟体检</span><button type="button" class="zd-probe-close" data-act="close-probe">✕</button>';
+					var closeBtn = probeBar.querySelector('[data-act="close-probe"]');
+					if (closeBtn) closeBtn.addEventListener('click', function() { probeBar.style.display = 'none'; });
+				});
+			});
+		}
+
+		var ipBtn = root.querySelector('[data-act="ip-check"]');
+		if (ipBtn && probeBar) {
+			ipBtn.addEventListener('click', function() {
+				ipBtn.disabled = true;
+				ipBtn.textContent = '检测中…';
+				probeBar.style.display = 'flex';
+				probeBar.innerHTML = '<span class="zd-probe-title">正在并行探测国内直连与国际/代理出口 IP…</span>';
+				callIpCheck().then(function(res) {
+					ipBtn.disabled = false;
+					ipBtn.textContent = '出口分流';
+					var d = (res && res.direct) || {};
+					var p = (res && res.proxy) || {};
+					var splitBadge = res && res.split_active
+						? '<span class="zd-probe-item is-ok"><i class="zd-probe-dot"></i><strong class="zd-probe-val">✓ 国内外分流生效</strong></span>'
+						: (d.ok && p.ok
+							? '<span class="zd-probe-item is-warn"><i class="zd-probe-dot"></i><strong class="zd-probe-val">同出口（直连或全局）</strong></span>'
+							: '<span class="zd-probe-item is-bad"><i class="zd-probe-dot"></i><strong class="zd-probe-val">部分出口不可达</strong></span>');
+					var itemsHtml = '' +
+						'<span class="zd-probe-item is-' + (d.ok ? 'ok' : 'bad') + '">' +
+						'<i class="zd-probe-dot"></i><span class="zd-probe-lbl">国内直连 IP</span>' +
+						'<strong class="zd-probe-val">' + zfmt.escHtml(d.ok ? d.ip : '超时') + '</strong></span>' +
+						'<span class="zd-probe-item is-' + (p.ok ? 'ok' : 'bad') + '">' +
+						'<i class="zd-probe-dot"></i><span class="zd-probe-lbl">国际 / 代理 IP</span>' +
+						'<strong class="zd-probe-val">' + zfmt.escHtml(p.ok ? p.ip : '超时') + '</strong></span>' +
+						splitBadge;
+					probeBar.innerHTML = '<span class="zd-probe-title">出口分流检测</span><div class="zd-probe-items">' + itemsHtml + '</div><button type="button" class="zd-probe-close" data-act="close-probe" aria-label="关闭检测条">✕</button>';
+					var closeBtn = probeBar.querySelector('[data-act="close-probe"]');
+					if (closeBtn) closeBtn.addEventListener('click', function() { probeBar.style.display = 'none'; });
+				}, function() {
+					ipBtn.disabled = false;
+					ipBtn.textContent = '出口分流';
+					probeBar.innerHTML = '<span class="zd-probe-title">出口 IP 检测失败</span><button type="button" class="zd-probe-close" data-act="close-probe">✕</button>';
 					var closeBtn = probeBar.querySelector('[data-act="close-probe"]');
 					if (closeBtn) closeBtn.addEventListener('click', function() { probeBar.style.display = 'none'; });
 				});
