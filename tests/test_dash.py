@@ -29,7 +29,7 @@ class ZwrtDashTests(unittest.TestCase):
     def test_package_layout_makefile_menu_acl_and_assets(self):
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         self.assertIn("PKG_NAME:=luci-app-zwrt-dash", makefile)
-        self.assertIn("PKG_VERSION:=2.6.2", makefile)
+        self.assertIn("PKG_VERSION:=2.7.0", makefile)
         # Guard against ucode regex NUL syntax error on newer ImmortalWrt ucode
         for uc_path in (ROOT / "root").rglob("*.uc"):
             uc_text = uc_path.read_text(encoding="utf-8")
@@ -192,6 +192,9 @@ class ZwrtDashTests(unittest.TestCase):
         self.assertIn("FM350_CACHE_FILE", uc)
         self.assertIn("function ubusCall(", uc)
         self.assertIn("function scanServiceProcs(", uc)
+        self.assertIn("version: '2.7.0'", uc)
+        self.assertIn("protocols", uc)
+        self.assertIn("sampled", uc)
         self.assertNotIn("(?:", uc, "ucode uses POSIX ERE; PCRE non-capturing groups fail")
 
     @unittest.skipUnless(NODE, "node runtime required")
@@ -378,9 +381,13 @@ export function cursor() {
                     "proc/sys/net/netfilter/nf_conntrack_count": "128\n",
                     "proc/sys/net/netfilter/nf_conntrack_max": "16384\n",
                     "proc/net/nf_conntrack": (
-                        "ipv4 2 tcp 6 432000 ESTABLISHED src=192.168.10.50 dst=1.1.1.1 sport=51234 dport=443\n"
-                        "ipv4 2 udp 17 30 src=192.168.10.50 dst=223.5.5.5 sport=53000 dport=53\n"
-                        "ipv4 2 tcp 6 120 ESTABLISHED src=192.168.10.60 dst=8.8.8.8 sport=41234 dport=443\n"
+                        "ipv4 2 tcp 6 432000 ESTABLISHED src=192.168.10.50 dst=1.1.1.1 sport=51234 dport=443 src=1.1.1.1 dst=10.0.0.1 sport=443 dport=51234\n"
+                        "ipv6 10 udp 17 179 src=fd00::50 dst=2606:4700::1 sport=52000 dport=443 src=2606:4700::1 dst=fd00::50 sport=443 dport=52000\n"
+                        "ipv4 2 udp 17 30 src=192.168.10.50 dst=223.5.5.5 sport=53000 dport=53 src=223.5.5.5 dst=10.0.0.1 sport=53 dport=53000\n"
+                        "ipv4 2 tcp 6 120 ESTABLISHED src=192.168.10.60 dst=8.8.8.8 sport=41234 dport=853 src=8.8.8.8 dst=10.0.0.1 sport=853 dport=41234\n"
+                        "ipv4 2 tcp 6 120 ESTABLISHED src=192.168.10.60 dst=93.184.216.34 sport=41235 dport=80 src=93.184.216.34 dst=10.0.0.1 sport=80 dport=41235\n"
+                        "ipv4 2 tcp 6 120 ESTABLISHED src=192.168.10.60 dst=1.2.3.4 sport=41236 dport=22\n"
+                        "ipv4 2 icmp 1 29 src=192.168.10.50 dst=1.1.1.1 type=8 code=0 id=1234\n"
                     ),
                     "sys/class/thermal/thermal_zone0/temp": "46500\n",
                     "sys/class/thermal/thermal_zone0/type": "cpu_thermal\n",
@@ -529,7 +536,7 @@ print(sprintf('%J\\n', {{ summary: out, bad, good, pref, probe, wolBad, wolOk, i
             self.assertEqual(res_ap.returncode, 0, res_ap.stderr + res_ap.stdout)
             bundle = json.loads(res_ap.stdout)
             data = bundle["summary"]
-            self.assertEqual(data["version"], "2.6.2")
+            self.assertEqual(data["version"], "2.7.0")
             self.assertTrue(data["capabilities"]["wizard"])
             self.assertTrue(data["capabilities"]["behav"])
             self.assertTrue(data["capabilities"]["files"])
@@ -553,6 +560,11 @@ print(sprintf('%J\\n', {{ summary: out, bad, good, pref, probe, wolBad, wolOk, i
             self.assertIsInstance(data["ota"], dict)
             self.assertEqual(data["conntrack"]["count"], 128)
             self.assertEqual(data["conntrack"]["max"], 16384)
+            self.assertEqual(data["conntrack"]["sampled"], 7)
+            self.assertEqual(
+                data["conntrack"]["protocols"],
+                {"https": 1, "quic": 1, "dns": 2, "http": 1, "other": 2},
+            )
             self.assertEqual(data["system"]["board_name"], "airpi,ap3000m")
             self.assertEqual(data["system"]["cpu"]["cores"], 2)
             self.assertEqual(data["uplink"]["primary"], "fm350")
@@ -569,8 +581,8 @@ print(sprintf('%J\\n', {{ summary: out, bad, good, pref, probe, wolBad, wolOk, i
             self.assertEqual(by_mac["aa:bb:cc:dd:ee:01"]["generation"], "Wi-Fi 6")
             self.assertEqual(by_mac["00:11:32:aa:bb:cc"]["type"], "wired")
             self.assertEqual(by_mac["00:11:32:aa:bb:cc"]["port"], "eth0")
-            self.assertEqual(by_mac["aa:bb:cc:dd:ee:01"]["conns"], 2)
-            self.assertEqual(by_mac["00:11:32:aa:bb:cc"]["conns"], 1)
+            self.assertEqual(by_mac["aa:bb:cc:dd:ee:01"]["conns"], 3)
+            self.assertEqual(by_mac["00:11:32:aa:bb:cc"]["conns"], 3)
             self.assertFalse(by_mac["00:11:32:aa:bb:cc"]["blocked"])
             self.assertTrue(bundle["ipChk"]["ok"])
             self.assertTrue(bundle["ipChk"]["split_active"])

@@ -1456,12 +1456,34 @@ function readConntrackStats() {
 	let count = int(trimStr(readfile(sp('/proc/sys/net/netfilter/nf_conntrack_count')) || '0'));
 	let max = int(trimStr(readfile(sp('/proc/sys/net/netfilter/nf_conntrack_max')) || '0'));
 	let per_ip = {};
+	let protocols = { https: 0, quic: 0, dns: 0, http: 0, other: 0 };
+	let sampled = 0;
 	let fp = open(sp('/proc/net/nf_conntrack'), 'r');
 	if (fp) {
 		let lines = 0;
 		let line;
 		while (lines < 8000 && (line = fp.read('line')) != null) {
 			lines++;
+			let is_tcp = index(line, ' tcp ') >= 0;
+			let is_udp = !is_tcp && index(line, ' udp ') >= 0;
+			let dport = '';
+			let dp = index(line, 'dport=');
+			if (dp >= 0) {
+				let ds = dp + 6;
+				let de = index(line, ' ', ds);
+				dport = de > ds ? substr(line, ds, de - ds) : trimStr(substr(line, ds));
+			}
+			if (is_tcp && dport == '443')
+				protocols.https++;
+			else if (is_udp && dport == '443')
+				protocols.quic++;
+			else if ((is_tcp || is_udp) && (dport == '53' || dport == '853'))
+				protocols.dns++;
+			else if (is_tcp && dport == '80')
+				protocols.http++;
+			else
+				protocols.other++;
+
 			let p = index(line, 'src=');
 			if (p < 0)
 				continue;
@@ -1472,10 +1494,11 @@ function readConntrackStats() {
 				per_ip[ip] = (per_ip[ip] || 0) + 1;
 		}
 		fp.close();
+		sampled = lines;
 		if (count == 0 && lines > 0)
 			count = lines;
 	}
-	return { count, max, per_ip };
+	return { count, max, sampled, protocols, per_ip };
 }
 
 function readBlockedMacs(u) {
@@ -1633,11 +1656,13 @@ const methods = {
 			}
 
 			return {
-				version: '2.6.2',
+				version: '2.7.0',
 				ts: time(),
 				conntrack: {
 					count: ct.count,
-					max: ct.max
+					max: ct.max,
+					sampled: ct.sampled,
+					protocols: ct.protocols
 				},
 				capabilities: {
 					modem: has_modem,
