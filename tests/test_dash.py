@@ -329,6 +329,147 @@ console.log('NODE_LOGIC_OK');
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         self.assertIn("NODE_LOGIC_OK", res.stdout)
 
+    @unittest.skipUnless(NODE, "node runtime required")
+    def test_batch1_svg_charts_in_node(self):
+        script = f"""
+const fs = require('fs');
+const assert = require('assert');
+function loadLuciMod(relPath, deps) {{
+	const src = fs.readFileSync('{ROOT}/' + relPath, 'utf8');
+	const keys = Object.keys(deps);
+	const vals = keys.map(k => deps[k]);
+	const fn = new Function(...keys, src);
+	return fn(...vals);
+}}
+const baseclass = {{ extend: (obj) => obj }};
+const zfmt = loadLuciMod('htdocs/luci-static/resources/zwrt_dash/fmt.js', {{ baseclass }});
+const zcharts = loadLuciMod('htdocs/luci-static/resources/zwrt_dash/charts.js', {{ baseclass, zfmt }});
+
+function makeBox() {{
+	return {{
+		innerHTML: '',
+		querySelector: () => null,
+		querySelectorAll: () => [],
+		addEventListener: () => {{}}
+	}};
+}}
+
+assert.strictEqual(typeof zcharts.computeRadarLayout, 'function');
+assert.strictEqual(typeof zcharts.renderWifiRadar, 'function');
+assert.strictEqual(typeof zcharts.renderQualityHeatmap, 'function');
+assert.strictEqual(typeof zcharts.renderConntrackInsights, 'function');
+
+// 1. computeRadarLayout: determinism, exact threshold radii, weak flag, band filter & repulsion
+const thresholdClients = [
+	{{ mac: 'aa:bb:cc:dd:ee:01', type: 'wifi', band_key: '5g', band: '5 GHz', ssid: 'ZWRT-5G', signal_dbm: -55, _id: {{ name: 'A' }}, _exp: {{ score: 98, label: '极佳', tier: 'ok' }} }},
+	{{ mac: 'aa:bb:cc:dd:ee:02', type: 'wifi', band_key: '5g', band: '5 GHz', ssid: 'ZWRT-5G', signal_dbm: -70, _id: {{ name: 'B' }}, _exp: {{ score: 82, label: '良好', tier: 'ok' }} }},
+	{{ mac: 'aa:bb:cc:dd:ee:03', type: 'wifi', band_key: '2g', band: '2.4 GHz', ssid: 'ZWRT-2G', signal_dbm: -85, _id: {{ name: 'C' }}, _exp: {{ score: 45, label: '较弱', tier: 'bad' }} }},
+	{{ mac: 'aa:bb:cc:dd:ee:04', type: 'wifi', band_key: '2g', band: '2.4 GHz', ssid: 'ZWRT-2G', signal_dbm: -79, ignore_signal_warn: true, _id: {{ name: 'IoT' }}, _exp: {{ score: 62, label: '一般', tier: 'warn' }} }},
+	{{ mac: 'aa:bb:cc:dd:ee:05', type: 'wired', _id: {{ name: 'NAS' }}, _exp: {{ score: 98, label: '极佳', tier: 'ok' }} }}
+];
+const lay1 = zcharts.computeRadarLayout(thresholdClients, {{ bandFilter: 'all', activeBands: ['5g', '2g'] }});
+const lay2 = zcharts.computeRadarLayout(thresholdClients, {{ bandFilter: 'all', activeBands: ['5g', '2g'] }});
+assert.strictEqual(lay1.nodes.length, 4);
+assert.deepStrictEqual(lay1.nodes.map(n => [n.mac, n.x, n.y]), lay2.nodes.map(n => [n.mac, n.x, n.y]));
+const n55 = lay1.nodes.find(n => n.mac === 'aa:bb:cc:dd:ee:01');
+const n70 = lay1.nodes.find(n => n.mac === 'aa:bb:cc:dd:ee:02');
+const n85 = lay1.nodes.find(n => n.mac === 'aa:bb:cc:dd:ee:03');
+const nIot = lay1.nodes.find(n => n.mac === 'aa:bb:cc:dd:ee:04');
+assert.ok(Math.abs(n55.r - 35) <= 0.6, 'r(-55)=' + n55.r);
+assert.ok(Math.abs(n70.r - 70) <= 0.6, 'r(-70)=' + n70.r);
+assert.ok(Math.abs(n85.r - 104) <= 0.6, 'r(-85)=' + n85.r);
+assert.strictEqual(n85.weak, true);
+assert.strictEqual(nIot.weak, false);
+assert.strictEqual(lay1.counts.strong, 1);
+assert.strictEqual(lay1.counts.good, 1);
+assert.strictEqual(lay1.counts.weak, 2);
+
+const lay2g = zcharts.computeRadarLayout(thresholdClients, {{ bandFilter: '2g', activeBands: ['5g', '2g'] }});
+assert.strictEqual(lay2g.nodes.length, 2);
+assert.ok(lay2g.nodes.every(n => n.bandKey === '2g'));
+
+// Anti-overlap repulsion for 4 clients clustered at -60 dBm
+const crowded = [0, 1, 2, 3].map(i => ({{
+	mac: '10:20:30:40:50:0' + i, type: 'wifi', band_key: '5g', signal_dbm: -60, _id: {{ name: 'Dev' + i }}, _exp: {{ score: 95, label: '极佳', tier: 'ok' }}
+}}));
+const layCrowd = zcharts.computeRadarLayout(crowded, {{ bandFilter: 'all', activeBands: ['5g'] }});
+for (let i = 0; i < layCrowd.nodes.length; i++) {{
+	for (let j = i + 1; j < layCrowd.nodes.length; j++) {{
+		const dist = Math.hypot(layCrowd.nodes[i].x - layCrowd.nodes[j].x, layCrowd.nodes[i].y - layCrowd.nodes[j].y);
+		assert.ok(dist >= 12, 'Nodes collided: dist=' + dist);
+	}}
+}}
+
+// 2. renderWifiRadar: SVG markers, XSS safety (Review Focus #3), empty state (Review Focus #5)
+const radarBox = makeBox();
+const xssClients = [
+	{{ mac: 'aa:11:22:33:44:55', type: 'wifi', band_key: '5g', band: '5 GHz', ssid: '" onmouseover="evil', signal_dbm: -79, _id: {{ name: '<img src=x onerror=alert(1)>' }}, _exp: {{ score: 50, label: '较弱', tier: 'bad' }} }}
+];
+const radios = [{{ device: 'radio1', band: '5 GHz', band_key: '5g' }}, {{ device: 'radio0', band: '2.4 GHz', band_key: '2g' }}];
+zcharts.renderWifiRadar(radarBox, xssClients, radios, {{ bandFilter: 'all', unit: 'bits' }});
+assert.ok(radarBox.innerHTML.includes('<svg'));
+assert.ok(radarBox.innerHTML.includes('-55') && radarBox.innerHTML.includes('-70') && radarBox.innerHTML.includes('-85 dBm'));
+assert.ok(radarBox.innerHTML.includes('zd-radar-node'));
+assert.ok(radarBox.innerHTML.includes('tabindex="0"') && radarBox.innerHTML.includes('role="button"'));
+assert.ok(radarBox.innerHTML.includes('stroke-dasharray'));
+assert.ok(!radarBox.innerHTML.includes('<img src=x'), 'XSS must be escaped');
+assert.ok(!radarBox.innerHTML.includes('" onmouseover="evil'), 'SSID XSS must be escaped');
+assert.ok(radarBox.innerHTML.includes('&lt;img'));
+
+const emptyRadar = makeBox();
+zcharts.renderWifiRadar(emptyRadar, [], radios, {{ bandFilter: 'all', unit: 'bits' }});
+assert.ok(emptyRadar.innerHTML.includes('当前暂无在线无线终端'));
+
+// 3. renderQualityHeatmap: 1-sample (Review Focus #5) & mixed 4-level
+const hm1 = makeBox();
+zcharts.renderQualityHeatmap(hm1, [{{ ts: 1700000000000, level: 'ok', reason: '主上行链路稳定', rx: 1000, tx: 500, cpuPct: 12 }}], {{ unit: 'bits' }});
+assert.ok(hm1.innerHTML.includes('在线率 100%'));
+assert.ok(hm1.innerHTML.includes('zd-hm-cell is-ok'));
+assert.ok(hm1.innerHTML.includes('正常') && hm1.innerHTML.includes('波动') && hm1.innerHTML.includes('异常') && hm1.innerHTML.includes('断线'));
+
+const hm4 = makeBox();
+zcharts.renderQualityHeatmap(hm4, [
+	{{ ts: 1700000000000, level: 'ok', reason: '稳定', rx: 0, tx: 0, cpuPct: 10 }},
+	{{ ts: 1700000003000, level: 'warn', reason: '波动', rx: 0, tx: 0, cpuPct: 78 }},
+	{{ ts: 1700000006000, level: 'bad', reason: '错包', rx: 0, tx: 0, cpuPct: 95 }},
+	{{ ts: 1700000009000, level: 'down', reason: '断线', rx: 0, tx: 0, cpuPct: 5 }}
+], {{ unit: 'bits' }});
+assert.ok(hm4.innerHTML.includes('在线率 75%'));
+assert.ok(hm4.innerHTML.includes('is-ok') && hm4.innerHTML.includes('is-warn') && hm4.innerHTML.includes('is-bad') && hm4.innerHTML.includes('is-down'));
+assert.ok(hm4.innerHTML.includes('aria-label='));
+
+// 4. renderConntrackInsights: Review Focus #1 (sampling threshold), #3 (XSS), #5 (empty/NaN), idle fallback
+const ctDrift = makeBox();
+zcharts.renderConntrackInsights(ctDrift, {{ count: 413, max: 16384, sampled: 412, protocols: {{ https: 200, quic: 100, dns: 50, http: 12, other: 50 }} }}, [
+	{{ mac: 'aa:00:00:00:00:01', conns: 12, _rateTotal: 0, _rateDown: 0, _rateUp: 0, _id: {{ name: 'IdleLow' }} }},
+	{{ mac: 'aa:00:00:00:00:02', conns: 45, _rateTotal: 0, _rateDown: 0, _rateUp: 0, _id: {{ name: '<b>IdleHigh</b>' }} }}
+], {{ unit: 'bits' }});
+assert.ok(ctDrift.innerHTML.includes('zd-ct-donut'));
+assert.ok(!ctDrift.innerHTML.includes('抽样'), 'Low-count drift must not trigger sampling footnote');
+assert.ok(ctDrift.innerHTML.includes('按活跃连接'));
+assert.ok(!ctDrift.innerHTML.includes('<b>IdleHigh</b>') && ctDrift.innerHTML.includes('&lt;b&gt;IdleHigh&lt;/b&gt;'));
+assert.ok(ctDrift.innerHTML.indexOf('IdleHigh') < ctDrift.innerHTML.indexOf('IdleLow'));
+
+const ctSampled = makeBox();
+zcharts.renderConntrackInsights(ctSampled, {{ count: 9500, max: 16384, sampled: 8000, protocols: {{ https: 5000, quic: 1500, dns: 500, http: 200, other: 800 }} }}, [
+	{{ mac: 'aa:00:00:00:00:01', conns: 100, _rateTotal: 5000, _rateDown: 4000, _rateUp: 1000, _id: {{ name: 'Slow' }} }},
+	{{ mac: 'aa:00:00:00:00:02', conns: 5, _rateTotal: 500000, _rateDown: 450000, _rateUp: 50000, _id: {{ name: 'Fast' }} }}
+], {{ unit: 'bits' }});
+assert.ok(ctSampled.innerHTML.includes('8,000') && ctSampled.innerHTML.includes('抽样'));
+assert.ok(ctSampled.innerHTML.includes('按实时速率'));
+assert.ok(ctSampled.innerHTML.indexOf('Fast') < ctSampled.innerHTML.indexOf('Slow'));
+
+const ctEmpty = makeBox();
+zcharts.renderConntrackInsights(ctEmpty, {{ count: 0, max: 16384, sampled: 0, protocols: {{ https: 0, quic: 0, dns: 0, http: 0, other: 0 }} }}, [], {{ unit: 'bits' }});
+assert.ok(ctEmpty.innerHTML.includes('暂无活跃连接'));
+assert.ok(!ctEmpty.innerHTML.includes('NaN'));
+
+console.log('BATCH1_CHARTS_OK');
+"""
+        res = subprocess.run([NODE, "-e", script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("BATCH1_CHARTS_OK", res.stdout)
+
     def test_ledsched_cross_midnight_and_manual_override(self):
         with tempfile.TemporaryDirectory() as tmp:
             sr = Path(tmp)

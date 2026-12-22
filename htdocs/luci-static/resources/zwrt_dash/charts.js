@@ -355,6 +355,500 @@ function renderThroughputLanes(container, lanes, tsHist, opts) {
 	}
 }
 
+/* ==================== v2.7.0 Wi-Fi Polar Signal Radar ==================== */
+
+var RADAR_CX = 160;
+var RADAR_CY = 130;
+
+function fnv1aHash(str) {
+	var s = String(str || '');
+	var h = 2166136261;
+	for (var i = 0; i < s.length; i++) {
+		h ^= s.charCodeAt(i);
+		h = (typeof Math.imul === 'function') ? Math.imul(h, 16777619) : ((h * 16777619) >>> 0);
+	}
+	return h >>> 0;
+}
+
+function rssiToRadius(dbm) {
+	var s = Math.max(-92, Math.min(-35, Number(dbm)));
+	if (s >= -55)
+		return 14 + ((-35 - s) / 20) * (35 - 14);
+	if (s >= -70)
+		return 35 + ((-55 - s) / 15) * (70 - 35);
+	if (s >= -85)
+		return 70 + ((-70 - s) / 15) * (104 - 70);
+	return 104 + ((-85 - s) / 7) * (112 - 104);
+}
+
+function computeRadarLayout(clients, opts) {
+	var o = opts || {};
+	var bandFilter = o.bandFilter || 'all';
+	var raw = Array.isArray(clients) ? clients : [];
+	var wifi = [];
+	var bandSet = {};
+
+	for (var i = 0; i < raw.length; i++) {
+		var c = raw[i];
+		if (!c || c.type !== 'wifi' || c.signal_dbm == null || !isFinite(Number(c.signal_dbm)))
+			continue;
+		var bk = c.band_key || '5g';
+		bandSet[bk] = true;
+		if (bandFilter !== 'all' && bk !== bandFilter)
+			continue;
+		wifi.push(c);
+	}
+
+	var activeBands = Array.isArray(o.activeBands) && o.activeBands.length
+		? o.activeBands
+		: Object.keys(bandSet);
+	var multiBand = (bandFilter === 'all' && activeBands.length > 1);
+
+	var sectors = {
+		'5g': [ -105 * Math.PI / 180, 45 * Math.PI / 180 ],
+		'2g': [ 60 * Math.PI / 180, 200 * Math.PI / 180 ],
+		'6g': [ 210 * Math.PI / 180, 250 * Math.PI / 180 ]
+	};
+
+	var counts = { total: wifi.length, strong: 0, good: 0, weak: 0 };
+	var nodes = [];
+
+	for (var j = 0; j < wifi.length; j++) {
+		var wc = wifi[j];
+		var sig = Number(wc.signal_dbm);
+		if (sig >= -55) counts.strong++;
+		else if (sig >= -70) counts.good++;
+		else counts.weak++;
+
+		var mac = String(wc.mac || ('idx-' + j)).toLowerCase();
+		var bKey = wc.band_key || '5g';
+		var r = rssiToRadius(sig);
+		var hFrac = (fnv1aHash(mac) % 10000) / 10000;
+		var sec = (multiBand && sectors[bKey]) ? sectors[bKey] : [ -Math.PI, Math.PI ];
+		var angle = sec[0] + hFrac * (sec[1] - sec[0]);
+		var x = RADAR_CX + r * Math.cos(angle);
+		var y = RADAR_CY + r * Math.sin(angle);
+
+		nodes.push({
+			client: wc,
+			mac: mac,
+			bandKey: bKey,
+			signal: sig,
+			r: Math.round(r * 10) / 10,
+			angle: angle,
+			x: Math.round(x * 10) / 10,
+			y: Math.round(y * 10) / 10,
+			weak: (sig < -75 && !wc.ignore_signal_warn),
+			active: Number(wc._rateTotal || 0) > 128000
+		});
+	}
+
+	// Deterministic sort + 4-pass angular repulsion so nearby nodes never collide
+	nodes.sort(function(a, b) {
+		if (a.angle !== b.angle) return a.angle - b.angle;
+		return a.mac < b.mac ? -1 : (a.mac > b.mac ? 1 : 0);
+	});
+
+	for (var pass = 0; pass < 4; pass++) {
+		var moved = false;
+		for (var a = 0; a < nodes.length; a++) {
+			for (var b = a + 1; b < nodes.length; b++) {
+				var dx = nodes[b].x - nodes[a].x;
+				var dy = nodes[b].y - nodes[a].y;
+				var dist = Math.sqrt(dx * dx + dy * dy);
+				if (dist < 16) {
+					var avgR = Math.max(18, (nodes[a].r + nodes[b].r) * 0.5);
+					var step = Math.max(0.22, (16.5 - dist) / avgR) * 0.55;
+					nodes[a].angle -= step;
+					nodes[b].angle += step;
+					nodes[a].x = Math.round(Math.max(16, Math.min(304, RADAR_CX + nodes[a].r * Math.cos(nodes[a].angle))) * 10) / 10;
+					nodes[a].y = Math.round(Math.max(16, Math.min(244, RADAR_CY + nodes[a].r * Math.sin(nodes[a].angle))) * 10) / 10;
+					nodes[b].x = Math.round(Math.max(16, Math.min(304, RADAR_CX + nodes[b].r * Math.cos(nodes[b].angle))) * 10) / 10;
+					nodes[b].y = Math.round(Math.max(16, Math.min(244, RADAR_CY + nodes[b].r * Math.sin(nodes[b].angle))) * 10) / 10;
+					moved = true;
+				}
+			}
+		}
+		if (!moved) break;
+	}
+
+	return { nodes: nodes, counts: counts };
+}
+
+function renderWifiRadar(container, clients, radios, opts) {
+	if (!container) return;
+	var o = opts || {};
+	var unit = o.unit || 'bits';
+	var lowPower = !!o.lowPower;
+	var bandFilter = o.bandFilter || 'all';
+	var radioList = Array.isArray(radios) ? radios : [];
+
+	var bandLabels = { '5g': '5 GHz', '2g': '2.4 GHz', '6g': '6 GHz' };
+	var activeBands = [];
+	var seenBand = {};
+	for (var r = 0; r < radioList.length; r++) {
+		var bk = radioList[r].band_key || '5g';
+		if (!seenBand[bk]) {
+			seenBand[bk] = true;
+			activeBands.push(bk);
+		}
+	}
+	if (bandFilter !== 'all' && !seenBand[bandFilter])
+		bandFilter = 'all';
+
+	var layout = computeRadarLayout(clients, { bandFilter: bandFilter, activeBands: activeBands });
+	var nodes = layout.nodes;
+	var counts = layout.counts;
+
+	var pillsHtml = '<button type="button" class="zd-radar-pill' + (bandFilter === 'all' ? ' is-active' : '') + '" data-rband="all">全部</button>';
+	for (var b = 0; b < activeBands.length; b++) {
+		var bId = activeBands[b];
+		pillsHtml += '<button type="button" class="zd-radar-pill is-band-' + zfmt.escHtml(bId) + (bandFilter === bId ? ' is-active' : '') + '" data-rband="' + zfmt.escHtml(bId) + '">' + zfmt.escHtml(bandLabels[bId] || bId) + '</button>';
+	}
+
+	var nodesSvg = '';
+	for (var i = 0; i < nodes.length; i++) {
+		var n = nodes[i];
+		var c = n.client;
+		var name = (c._id && c._id.name) || c.alias || c.dhcp_name || c.mac || '终端';
+		var bandTxt = c.band || bandLabels[n.bandKey] || n.bandKey;
+		var expLabel = (c._exp && c._exp.label) ? (c._exp.label + ' ' + c._exp.score + '分') : '';
+		var aria = name + ' · ' + bandTxt + ' · ' + n.signal + ' dBm' + (expLabel ? (' · ' + expLabel) : '');
+		var cls = 'zd-radar-node is-band-' + zfmt.escHtml(n.bandKey) + (n.weak ? ' is-weak' : '') + (n.active && !lowPower ? ' is-active' : '');
+		nodesSvg += '<g class="' + cls + '" tabindex="0" role="button" data-idx="' + i + '" data-mac="' + zfmt.escHtml(n.mac) + '" aria-label="' + zfmt.escHtml(aria) + '">' +
+			(n.active && !lowPower ? '<circle class="zd-radar-halo" cx="' + n.x + '" cy="' + n.y + '" r="10.5"/>' : '') +
+			(n.weak ? '<circle class="zd-radar-warn-ring" cx="' + n.x + '" cy="' + n.y + '" r="9.5" fill="none" stroke="var(--zd-warn)" stroke-width="1.4" stroke-dasharray="3 2"/>' : '') +
+			'<circle class="zd-radar-hit" cx="' + n.x + '" cy="' + n.y + '" r="11" fill="transparent"/>' +
+			'<circle class="zd-radar-dot" cx="' + n.x + '" cy="' + n.y + '" r="5.2"/>' +
+			'</g>';
+	}
+
+	var emptyOverlay = nodes.length === 0
+		? '<div class="zd-radar-empty">当前暂无在线无线终端</div>'
+		: '';
+
+	var defaultHud = nodes.length === 0
+		? '当前筛选条件下无无线终端'
+		: '悬停或聚焦点位查看信号详情 · 点击打开终端抽屉';
+
+	container.innerHTML = '' +
+		'<div class="zd-card-head">' +
+		'<div class="zd-card-title-grp">' +
+		'<span class="zd-card-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/></svg></span>' +
+		'<h3>Wi-Fi 信号极坐标雷达</h3>' +
+		'<span class="zd-head-hint">' + counts.total + ' 台在线</span>' +
+		'</div>' +
+		'<div class="zd-radar-pills" role="group" aria-label="频段筛选">' + pillsHtml + '</div>' +
+		'</div>' +
+		'<div class="zd-radar-stage">' +
+		'<svg class="zd-radar-svg" viewBox="0 0 320 260" role="img" aria-label="Wi-Fi 客户端信号强度雷达图">' +
+		'<circle class="zd-radar-ring is-outer" cx="160" cy="130" r="104"/>' +
+		'<circle class="zd-radar-ring is-mid" cx="160" cy="130" r="70"/>' +
+		'<circle class="zd-radar-ring is-inner" cx="160" cy="130" r="35"/>' +
+		'<line class="zd-radar-axis" x1="52" y1="130" x2="268" y2="130"/>' +
+		'<line class="zd-radar-axis" x1="160" y1="22" x2="160" y2="238"/>' +
+		'<text class="zd-radar-rlabel" x="164" y="92">-55</text>' +
+		'<text class="zd-radar-rlabel" x="164" y="57">-70</text>' +
+		'<text class="zd-radar-rlabel" x="164" y="23">-85 dBm</text>' +
+		'<circle class="zd-radar-ap-ring" cx="160" cy="130" r="10"/>' +
+		'<circle class="zd-radar-ap" cx="160" cy="130" r="4"/>' +
+		'<text class="zd-radar-ap-lbl" x="160" y="147" text-anchor="middle">AP</text>' +
+		nodesSvg +
+		'</svg>' +
+		emptyOverlay +
+		'</div>' +
+		'<div class="zd-radar-hud" data-zd="radar-hud" aria-live="polite">' + zfmt.escHtml(defaultHud) + '</div>' +
+		'<div class="zd-radar-foot">' +
+		'<span class="zd-rf-chip"><i class="zd-rf-dot is-ok"></i>极佳 ≥-55 <strong>' + counts.strong + '</strong></span>' +
+		'<span class="zd-rf-chip"><i class="zd-rf-dot is-good"></i>良好 -55~-70 <strong>' + counts.good + '</strong></span>' +
+		'<span class="zd-rf-chip"><i class="zd-rf-dot is-weak"></i>偏弱 &lt;-70 <strong>' + counts.weak + '</strong></span>' +
+		'</div>';
+
+	var hud = container.querySelector('[data-zd="radar-hud"]');
+
+	function showNodeHud(idx) {
+		var item = nodes[idx];
+		if (!item || !hud) return;
+		var cl = item.client;
+		var nm = (cl._id && cl._id.name) || cl.alias || cl.dhcp_name || cl.mac || '终端';
+		var bd = cl.band || bandLabels[item.bandKey] || item.bandKey;
+		var ssid = cl.ssid ? (' · ' + cl.ssid) : '';
+		var nego = (cl.tx_rate_mbps || cl.rx_rate_mbps)
+			? (' · 协商 ' + Math.round(cl.tx_rate_mbps || 0) + '/' + Math.round(cl.rx_rate_mbps || 0) + ' Mbps')
+			: '';
+		var rate = cl._rateTotal > 0 ? (' · 实时 ' + zfmt.fmtRate(cl._rateTotal, unit)) : '';
+		var score = (cl._exp && cl._exp.label) ? (' · ' + cl._exp.label + ' ' + cl._exp.score + '分') : '';
+		var warnTag = item.weak ? '<span class="zd-radar-warn-tag">⚠ 信号偏弱</span> ' : '';
+		hud.innerHTML = warnTag + '<strong>' + zfmt.escHtml(nm) + '</strong><span>' +
+			zfmt.escHtml(bd + ssid + ' · ' + item.signal + ' dBm' + nego + rate + score) + '</span>';
+	}
+
+	function resetHud() {
+		if (hud) hud.textContent = defaultHud;
+	}
+
+	var pillEls = container.querySelectorAll('.zd-radar-pill');
+	for (var pi = 0; pi < pillEls.length; pi++) {
+		pillEls[pi].addEventListener('click', function() {
+			var nextBand = this.getAttribute('data-rband') || 'all';
+			if (typeof o.onChangeBand === 'function')
+				o.onChangeBand(nextBand);
+		});
+	}
+
+	var nodeEls = container.querySelectorAll('.zd-radar-node');
+	for (var ni = 0; ni < nodeEls.length; ni++) {
+		nodeEls[ni].addEventListener('mouseenter', function() {
+			showNodeHud(Number(this.getAttribute('data-idx')));
+		});
+		nodeEls[ni].addEventListener('focus', function() {
+			showNodeHud(Number(this.getAttribute('data-idx')));
+		});
+		nodeEls[ni].addEventListener('mouseleave', resetHud);
+		nodeEls[ni].addEventListener('blur', resetHud);
+		nodeEls[ni].addEventListener('click', function() {
+			var mac = this.getAttribute('data-mac');
+			if (mac && typeof o.onSelectClient === 'function')
+				o.onSelectClient(mac);
+		});
+		nodeEls[ni].addEventListener('keydown', function(ev) {
+			if (ev.key === 'Enter' || ev.key === ' ') {
+				ev.preventDefault();
+				var mac = this.getAttribute('data-mac');
+				if (mac && typeof o.onSelectClient === 'function')
+					o.onSelectClient(mac);
+			}
+		});
+	}
+}
+
+/* ==================== v2.7.0 5-Minute Network Quality Heatmap Strip ==================== */
+
+var HM_LEVEL_LABELS = {
+	ok: '正常',
+	warn: '波动',
+	bad: '异常',
+	down: '断线'
+};
+
+function renderQualityHeatmap(container, qualityHist, opts) {
+	if (!container) return;
+	var o = opts || {};
+	var unit = o.unit || 'bits';
+	var list = Array.isArray(qualityHist) ? qualityHist : [];
+	var cnt = { ok: 0, warn: 0, bad: 0, down: 0 };
+
+	for (var i = 0; i < list.length; i++) {
+		var lv = list[i] && list[i].level;
+		if (cnt[lv] != null) cnt[lv]++;
+		else cnt.ok++;
+	}
+
+	var availPct = list.length > 0 ? Math.round(((list.length - cnt.down) / list.length) * 100) : 100;
+	var padCount = list.length < 20 ? (20 - list.length) : 0;
+	var cellsHtml = '';
+
+	for (var p = 0; p < padCount; p++) {
+		cellsHtml += '<span class="zd-hm-cell is-empty" aria-hidden="true"></span>';
+	}
+	for (var j = 0; j < list.length; j++) {
+		var s = list[j] || {};
+		var level = HM_LEVEL_LABELS[s.level] ? s.level : 'ok';
+		var clk = s.ts ? zfmt.fmtClock(s.ts) : '--:--:--';
+		var lbl = clk + ' · ' + HM_LEVEL_LABELS[level] + ' · ' + (s.reason || '');
+		cellsHtml += '<button type="button" class="zd-hm-cell is-' + level + '" data-hidx="' + j + '" aria-label="' + zfmt.escHtml(lbl) + '"></button>';
+	}
+
+	function formatDetail(sample) {
+		if (!sample) return '等待采集链路质量样本…';
+		var lv = HM_LEVEL_LABELS[sample.level] ? sample.level : 'ok';
+		var clk = sample.ts ? zfmt.fmtClock(sample.ts) : '--:--:--';
+		var extra = '';
+		if (sample.primary === 'fm350' && sample.sinr != null)
+			extra += ' · SINR ' + sample.sinr + ' dB';
+		if (sample.primary === 'fm350' && sample.rsrp != null)
+			extra += ' / RSRP ' + sample.rsrp + ' dBm';
+		return '<span class="zd-hm-badge is-' + lv + '">' + zfmt.escHtml(HM_LEVEL_LABELS[lv]) + '</span>' +
+			'<span class="zd-hm-ts">' + zfmt.escHtml(clk) + '</span>' +
+			'<span class="zd-hm-reason">' + zfmt.escHtml(sample.reason || '') + '</span>' +
+			'<span class="zd-hm-meta">' + zfmt.escHtml('↓' + zfmt.fmtRate(sample.rx || 0, unit) + ' ↑' + zfmt.fmtRate(sample.tx || 0, unit) + ' · CPU ' + (sample.cpuPct || 0) + '%' + extra) + '</span>';
+	}
+
+	var latest = list.length ? list[list.length - 1] : null;
+	var summaryTxt = '在线率 ' + availPct + '% · 正常 ' + cnt.ok + ' / 波动 ' + cnt.warn + ' / 异常 ' + cnt.bad + (cnt.down > 0 ? (' / 断线 ' + cnt.down) : '');
+
+	container.innerHTML = '' +
+		'<div class="zd-hm-head">' +
+		'<span class="zd-hm-title">近 5 分钟链路质量热力条</span>' +
+		'<span class="zd-hm-summary">' + zfmt.escHtml(summaryTxt) + '</span>' +
+		'</div>' +
+		'<div class="zd-hm-strip" role="group" aria-label="近 5 分钟链路质量采样条">' + cellsHtml + '</div>' +
+		'<div class="zd-hm-detail" data-zd="hm-detail" aria-live="polite">' + formatDetail(latest) + '</div>' +
+		'<div class="zd-hm-legend">' +
+		'<span class="zd-hm-leg"><i class="zd-hm-swatch is-ok"></i>正常</span>' +
+		'<span class="zd-hm-leg"><i class="zd-hm-swatch is-warn"></i>波动</span>' +
+		'<span class="zd-hm-leg"><i class="zd-hm-swatch is-bad"></i>异常</span>' +
+		'<span class="zd-hm-leg"><i class="zd-hm-swatch is-down"></i>断线</span>' +
+		'</div>';
+
+	var detailEl = container.querySelector('[data-zd="hm-detail"]');
+	var cellEls = container.querySelectorAll('button.zd-hm-cell');
+	for (var ci = 0; ci < cellEls.length; ci++) {
+		cellEls[ci].addEventListener('mouseenter', function() {
+			var idx = Number(this.getAttribute('data-hidx'));
+			if (detailEl && list[idx]) detailEl.innerHTML = formatDetail(list[idx]);
+		});
+		cellEls[ci].addEventListener('focus', function() {
+			var idx = Number(this.getAttribute('data-hidx'));
+			if (detailEl && list[idx]) detailEl.innerHTML = formatDetail(list[idx]);
+		});
+		cellEls[ci].addEventListener('click', function() {
+			var idx = Number(this.getAttribute('data-hidx'));
+			if (detailEl && list[idx]) detailEl.innerHTML = formatDetail(list[idx]);
+		});
+	}
+}
+
+/* ==================== v2.7.0 Conntrack Protocol Donut & Top Active Clients ==================== */
+
+function renderConntrackInsights(container, conntrack, clients, opts) {
+	if (!container) return;
+	var o = opts || {};
+	var unit = o.unit || 'bits';
+	var ct = conntrack || {};
+	var count = Math.max(0, Number(ct.count || 0));
+	var max = Math.max(0, Number(ct.max || 0));
+	var sampled = Math.max(0, Number(ct.sampled || 0));
+	var protos = ct.protocols || {};
+
+	var buckets = [
+		{ key: 'https', label: 'HTTPS', sub: '443/TCP', color: 'var(--zd-accent)', val: Math.max(0, Number(protos.https || 0)) },
+		{ key: 'quic',  label: 'QUIC',  sub: '443/UDP', color: 'var(--zd-ul)',     val: Math.max(0, Number(protos.quic || 0)) },
+		{ key: 'dns',   label: 'DNS',   sub: '53/853',  color: 'var(--zd-ok)',     val: Math.max(0, Number(protos.dns || 0)) },
+		{ key: 'http',  label: 'HTTP',  sub: '80/TCP',  color: 'var(--zd-warn)',   val: Math.max(0, Number(protos.http || 0)) },
+		{ key: 'other', label: '其他',  sub: 'Other',   color: 'var(--zd-muted)',  val: Math.max(0, Number(protos.other || 0)) }
+	];
+
+	var protoTotal = 0;
+	for (var i = 0; i < buckets.length; i++)
+		protoTotal += buckets[i].val;
+
+	var r = 50;
+	var C = 2 * Math.PI * r;
+	var arcsSvg = '';
+	var offset = 0;
+
+	if (protoTotal > 0) {
+		for (var b = 0; b < buckets.length; b++) {
+			var bk = buckets[b];
+			if (bk.val <= 0) continue;
+			var seg = (bk.val / protoTotal) * C;
+			var gap = Math.max(0, C - seg);
+			arcsSvg += '<circle class="zd-ct-arc" cx="70" cy="70" r="' + r + '" fill="none" stroke="' + bk.color + '" stroke-width="15" ' +
+				'stroke-dasharray="' + seg.toFixed(2) + ' ' + gap.toFixed(2) + '" stroke-dashoffset="' + (-offset).toFixed(2) + '" transform="rotate(-90 70 70)"/>';
+			offset += seg;
+		}
+	}
+
+	var isEmptyCt = (count === 0 && protoTotal === 0);
+	var utilSub = isEmptyCt
+		? '暂无活跃连接'
+		: (max > 0 ? ('占上限 ' + Math.min(100, Math.round((count / max) * 100)) + '%') : '活跃连接');
+
+	var legendHtml = '';
+	for (var l = 0; l < buckets.length; l++) {
+		var item = buckets[l];
+		var pct = protoTotal > 0 ? Math.round((item.val / protoTotal) * 100) : 0;
+		legendHtml += '<div class="zd-ct-leg-row">' +
+			'<span class="zd-ct-leg-k"><i class="zd-ct-swatch" style="background:' + item.color + '"></i>' +
+			'<strong>' + zfmt.escHtml(item.label) + '</strong><small>' + zfmt.escHtml(item.sub) + '</small></span>' +
+			'<span class="zd-ct-leg-v">' + item.val + ' <em>' + pct + '%</em></span>' +
+			'</div>';
+	}
+
+	var sampledNote = (sampled >= 8000 && count > sampled)
+		? '<div class="zd-ct-note">分布基于前 8,000 条连接抽样</div>'
+		: '';
+
+	// Right side: Top 5 Active Clients (by live throughput; idle fallback to active conns)
+	var cliList = Array.isArray(clients) ? clients : [];
+	var hasTraffic = false;
+	for (var cIdx = 0; cIdx < cliList.length; cIdx++) {
+		if (Number(cliList[cIdx]._rateTotal || 0) > 0) {
+			hasTraffic = true;
+			break;
+		}
+	}
+
+	var ranked = [];
+	for (var k = 0; k < cliList.length; k++) {
+		var cli = cliList[k];
+		if (!cli) continue;
+		var metric = hasTraffic ? Number(cli._rateTotal || 0) : Number(cli.conns || 0);
+		if (metric > 0)
+			ranked.push({ client: cli, metric: metric });
+	}
+	ranked.sort(function(a, b) { return b.metric - a.metric; });
+	ranked = ranked.slice(0, 5);
+
+	var modeLabel = hasTraffic ? '按实时速率' : '按活跃连接';
+	var topHtml = '';
+	if (!ranked.length) {
+		topHtml = '<div class="zd-top-empty">当前暂无活跃流量或连接终端</div>';
+	} else {
+		var maxMetric = ranked[0].metric || 1;
+		for (var t = 0; t < ranked.length; t++) {
+			var row = ranked[t];
+			var rc = row.client;
+			var rName = (rc._id && rc._id.name) || rc.alias || rc.dhcp_name || rc.ip || rc.mac || '终端';
+			var pctW = Math.max(5, Math.min(100, Math.round((row.metric / maxMetric) * 100)));
+			var primaryVal = hasTraffic ? zfmt.fmtRate(row.metric, unit) : (row.metric + ' 连接');
+			var subVal = hasTraffic ? ((rc.conns || 0) + ' 连接') : (rc.ip || '');
+			var macAttr = String(rc.mac || '').toLowerCase();
+			topHtml += '<button type="button" class="zd-top-cli-row" data-mac="' + zfmt.escHtml(macAttr) + '" aria-label="' + zfmt.escHtml(rName + ' · ' + primaryVal) + '">' +
+				'<div class="zd-top-cli-head">' +
+				'<span class="zd-top-cli-name"><em class="zd-top-rank">' + (t + 1) + '</em>' + zfmt.escHtml(rName) + '</span>' +
+				'<span class="zd-top-cli-val">' + zfmt.escHtml(primaryVal) + (subVal ? (' <small>' + zfmt.escHtml(subVal) + '</small>') : '') + '</span>' +
+				'</div>' +
+				'<div class="zd-top-bar"><span class="zd-top-bar-fill" style="width:' + pctW + '%"></span></div>' +
+				'</button>';
+		}
+	}
+
+	container.innerHTML = '' +
+		'<div class="zd-card-head">' +
+		'<div class="zd-card-title-grp">' +
+		'<span class="zd-card-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21.21 15.89A10 10 0 1 1 8 2.83"/><path d="M22 12A10 10 0 0 0 12 2v10z"/></svg></span>' +
+		'<h3>实时连接协议与活跃排行</h3>' +
+		'</div>' +
+		'<span class="zd-ct-mode-badge">' + zfmt.escHtml(modeLabel) + '</span>' +
+		'</div>' +
+		'<div class="zd-ct-grid">' +
+		'<div class="zd-ct-donut-col">' +
+		'<svg class="zd-ct-donut" viewBox="0 0 140 140" role="img" aria-label="实时连接追踪协议分布环">' +
+		'<circle class="zd-ct-track" cx="70" cy="70" r="' + r + '" fill="none" stroke-width="15"/>' +
+		arcsSvg +
+		'<text class="zd-ct-total" x="70" y="68" text-anchor="middle">' + zfmt.escHtml(String(count)) + '</text>' +
+		'<text class="zd-ct-sub" x="70" y="85" text-anchor="middle">' + zfmt.escHtml(utilSub) + '</text>' +
+		'</svg>' +
+		'<div class="zd-ct-legend">' + legendHtml + sampledNote + '</div>' +
+		'</div>' +
+		'<div class="zd-ct-top-col">' +
+		'<div class="zd-top-title">Top 5 活跃终端</div>' +
+		'<div class="zd-top-list">' + topHtml + '</div>' +
+		'</div>' +
+		'</div>';
+
+	var rowEls = container.querySelectorAll('.zd-top-cli-row');
+	for (var ri = 0; ri < rowEls.length; ri++) {
+		rowEls[ri].addEventListener('click', function() {
+			var mac = this.getAttribute('data-mac');
+			if (mac && typeof o.onSelectClient === 'function')
+				o.onSelectClient(mac);
+		});
+	}
+}
+
 return baseclass.extend({
 	niceCeiling: niceCeiling,
 	buildSmoothPath: buildSmoothPath,
@@ -362,5 +856,9 @@ return baseclass.extend({
 	renderMiniRateSparkline: renderMiniRateSparkline,
 	renderSignalSparkline: renderSignalSparkline,
 	renderSpectrumBar: renderSpectrumBar,
-	renderThroughputLanes: renderThroughputLanes
+	renderThroughputLanes: renderThroughputLanes,
+	computeRadarLayout: computeRadarLayout,
+	renderWifiRadar: renderWifiRadar,
+	renderQualityHeatmap: renderQualityHeatmap,
+	renderConntrackInsights: renderConntrackInsights
 });
