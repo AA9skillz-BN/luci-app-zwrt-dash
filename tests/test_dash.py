@@ -29,7 +29,7 @@ class ZwrtDashTests(unittest.TestCase):
     def test_package_layout_makefile_menu_acl_and_assets(self):
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         self.assertIn("PKG_NAME:=luci-app-zwrt-dash", makefile)
-        self.assertIn("PKG_VERSION:=2.6.1", makefile)
+        self.assertIn("PKG_VERSION:=2.6.2", makefile)
         # Guard against ucode regex NUL syntax error on newer ImmortalWrt ucode
         for uc_path in (ROOT / "root").rglob("*.uc"):
             uc_text = uc_path.read_text(encoding="utf-8")
@@ -66,6 +66,10 @@ class ZwrtDashTests(unittest.TestCase):
         self.assertEqual(clean_css.count("{"), clean_css.count("}"))
         self.assertIn(':root[data-theme="dark"] .dt-page.zd-page', css)
         self.assertIn("html.dark .dt-page.zd-page", css)
+
+        ov_js = (ROOT / "htdocs/luci-static/resources/view/zwrt-dash/overview.js").read_text(encoding="utf-8")
+        for tok in ("?v=2.6.2", "admin/zwrt-store", "admin/system/zwrt-fix", "data.store", "data.fix"):
+            self.assertIn(tok, ov_js)
 
         menu = json.loads((ROOT / "root/usr/share/luci/menu.d/luci-app-zwrt-dash.json").read_text(encoding="utf-8"))
         self.assertEqual(menu["admin/status/dashboard"]["order"], 0)
@@ -387,6 +391,10 @@ export function cursor() {
                     "usr/share/luci/menu.d/luci-app-zwrt-files.json": "{}\n",
                     "usr/share/luci/menu.d/luci-app-zwrt-pbr.json": "{}\n",
                     "usr/share/luci/menu.d/luci-app-zwrt-ai.json": "{}\n",
+                    "usr/share/luci/menu.d/luci-app-zwrt-store.json": "{}\n",
+                    "usr/share/luci/menu.d/luci-app-zwrt-fix.json": "{}\n",
+                    "tmp/zwrt-store-hotlist-cache.json": json.dumps({"ts": 1700000000, "data": {"updates_count": 3}}) + "\n",
+                    "tmp/zwrt-fix-cache.json": json.dumps({"pending_count": 2, "critical_count": 1, "checked_at": 1700000000}) + "\n",
                     "etc/config/zwrt_dash": "config prefs 'ui'\n\toption unit 'bits'\n",
                     tag_file.lstrip("/"): tag_val + "\n",
                 }
@@ -521,12 +529,17 @@ print(sprintf('%J\\n', {{ summary: out, bad, good, pref, probe, wolBad, wolOk, i
             self.assertEqual(res_ap.returncode, 0, res_ap.stderr + res_ap.stdout)
             bundle = json.loads(res_ap.stdout)
             data = bundle["summary"]
-            self.assertEqual(data["version"], "2.6.1")
+            self.assertEqual(data["version"], "2.6.2")
             self.assertTrue(data["capabilities"]["wizard"])
             self.assertTrue(data["capabilities"]["behav"])
             self.assertTrue(data["capabilities"]["files"])
             self.assertTrue(data["capabilities"]["pbr"])
             self.assertTrue(data["capabilities"]["ai"])
+            self.assertTrue(data["capabilities"]["store"])
+            self.assertTrue(data["capabilities"]["fix"])
+            self.assertEqual(data["store"]["hot_updates"], 3)
+            self.assertEqual(data["fix"]["pending_count"], 2)
+            self.assertEqual(data["fix"]["critical_count"], 1)
             self.assertTrue(bundle["wGet"]["ok"])
             self.assertNotIn("key", bundle["wGet"]["ifaces"][0], "wifi_quick_get must NEVER return plaintext key")
             self.assertTrue(bundle["wGet"]["ifaces"][0]["has_key"])

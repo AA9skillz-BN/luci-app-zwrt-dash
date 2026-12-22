@@ -177,7 +177,7 @@ return view.extend({
 			var link = document.createElement('link');
 			link.id = 'zwrt-dash-css';
 			link.rel = 'stylesheet';
-			link.href = L.resource('view/zwrt-dash/overview.css') + '?v=2.6.1';
+			link.href = L.resource('view/zwrt-dash/overview.css') + '?v=2.6.2';
 			document.head.appendChild(link);
 		}
 
@@ -619,10 +619,31 @@ return view.extend({
 					href: L.url('admin/system/zwrt-ai')
 				});
 			}
+			if (caps.store) {
+				var stInfo = data.store || {};
+				var stCnt = Number(stInfo.hot_updates || 0);
+				ecoRows.push({
+					label: 'ZWRT 商店',
+					val: stCnt > 0 ? ('+' + stCnt + ' 组件可更新') : '软件市场 · 12 组件热更',
+					tone: stCnt > 0 ? 'warn' : 'info',
+					href: stCnt > 0 ? (L.url('admin/zwrt-store') + '#hot') : L.url('admin/zwrt-store')
+				});
+			}
+			if (caps.fix) {
+				var fxInfo = data.fix || {};
+				var fxCrit = Number(fxInfo.critical_count || 0);
+				var fxPend = Number(fxInfo.pending_count || 0);
+				ecoRows.push({
+					label: '补丁与修复',
+					val: fxCrit > 0 ? ('⚠ ' + fxCrit + ' 个高危待修') : (fxPend > 0 ? (fxPend + ' 个待修补丁') : '原子热补丁 · 离线自愈'),
+					tone: fxCrit > 0 ? 'bad' : (fxPend > 0 ? 'warn' : 'ok'),
+					href: L.url('admin/system/zwrt-fix')
+				});
+			}
 			if (caps.ota) {
 				ecoRows.push({
 					label: '在线 OTA 升级',
-					val: '检查与一键升级',
+					val: '整机固件检查与一键升级',
 					tone: 'info',
 					href: L.url(caps.ota_path)
 				});
@@ -1001,15 +1022,36 @@ return view.extend({
 			}
 			if (caps.ota) {
 				var ota = data.ota || {};
-				var otaBadge = ota.firmware_update
-					? '固件可更新'
-					: (ota.hot_updates > 0 ? ('+' + ota.hot_updates + ' 组件可更新') : '已是最新');
+				var otaBadge = ota.firmware_update ? '固件可更新' : '已是最新';
 				pills.push({
 					label: 'ZWRT OTA',
 					val: otaBadge,
-					tone: (ota.firmware_update || ota.hot_updates > 0) ? 'warn' : 'info',
+					tone: ota.firmware_update ? 'warn' : 'info',
 					href: L.url(caps.ota_path)
 				});
+			}
+			if (caps.store) {
+				var stObj = data.store || {};
+				var hotCnt = Number(stObj.hot_updates || 0);
+				pills.push({
+					label: 'ZWRT 商店',
+					val: hotCnt > 0 ? ('+' + hotCnt + ' 组件可更新') : '应用与热更新',
+					tone: hotCnt > 0 ? 'warn' : 'info',
+					href: hotCnt > 0 ? (L.url('admin/zwrt-store') + '#hot') : L.url('admin/zwrt-store')
+				});
+			}
+			if (caps.fix) {
+				var fxObj = data.fix || {};
+				var critCnt = Number(fxObj.critical_count || 0);
+				var pendCnt = Number(fxObj.pending_count || 0);
+				if (critCnt > 0 || pendCnt > 0) {
+					pills.push({
+						label: '补丁与修复',
+						val: critCnt > 0 ? ('⚠ ' + critCnt + ' 高危待修') : (pendCnt + ' 个待修补丁'),
+						tone: critCnt > 0 ? 'bad' : 'warn',
+						href: L.url('admin/system/zwrt-fix')
+					});
+				}
 			}
 
 			if (!pills.length) {

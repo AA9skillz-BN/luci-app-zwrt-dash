@@ -1535,6 +1535,8 @@ const methods = {
 			let has_files = access(sp('/usr/share/luci/menu.d/luci-app-zwrt-files.json')) != null;
 			let has_pbr = access(sp('/usr/share/luci/menu.d/luci-app-zwrt-pbr.json')) != null;
 			let has_ai = access(sp('/usr/share/luci/menu.d/luci-app-zwrt-ai.json')) != null;
+			let has_store = access(sp('/usr/share/luci/menu.d/luci-app-zwrt-store.json')) != null;
+			let has_fix = access(sp('/usr/share/luci/menu.d/luci-app-zwrt-fix.json')) != null;
 
 			let fm_dev = has_modem ? (u.get('network', 'fm350', 'device') || 'eth2') : '';
 			let wan = readWanSummary(board_name, fm_dev);
@@ -1595,9 +1597,11 @@ const methods = {
 			for (let p in ports)
 				p.clients_count = wiredPerPort[p.dev] || 0;
 
-			// Zero-fork read of cached OTA firmware/plugin update flags
+			// Zero-fork read of cached OTA firmware, Store hot-update & Fix patch alerts
 			let ota_fw_update = false;
-			let ota_hot_updates = 0;
+			let store_hot_updates = 0;
+			let fix_pending = 0;
+			let fix_critical = 0;
 			if (has_ota) {
 				let chk_raw = readfile(sp('/tmp/zwrt-ota-check.json'));
 				if (chk_raw) {
@@ -1605,17 +1609,31 @@ const methods = {
 					try { chk = json(chk_raw); } catch (e) {}
 					if (chk && chk.update) ota_fw_update = true;
 				}
-				let hot_raw = readfile(sp('/tmp/zwrt-ota-hotlist-cache.json'));
+			}
+			if (has_store || has_ota) {
+				let hot_raw = readfile(sp('/tmp/zwrt-store-hotlist-cache.json'))
+					|| readfile(sp('/tmp/zwrt-ota-hotlist-cache.json'));
 				if (hot_raw) {
 					let hot = null;
 					try { hot = json(hot_raw); } catch (e) {}
 					if (hot && hot.data && hot.data.updates_count != null)
-						ota_hot_updates = int(hot.data.updates_count);
+						store_hot_updates = int(hot.data.updates_count);
+				}
+			}
+			if (has_fix) {
+				let fix_raw = readfile(sp('/tmp/zwrt-fix-cache.json'));
+				if (fix_raw) {
+					let fx = null;
+					try { fx = json(fix_raw); } catch (e) {}
+					if (fx) {
+						if (fx.pending_count != null) fix_pending = int(fx.pending_count);
+						if (fx.critical_count != null) fix_critical = int(fx.critical_count);
+					}
 				}
 			}
 
 			return {
-				version: '2.6.1',
+				version: '2.6.2',
 				ts: time(),
 				conntrack: {
 					count: ct.count,
@@ -1637,11 +1655,20 @@ const methods = {
 					files: has_files,
 					pbr: has_pbr,
 					ai: has_ai,
+					store: has_store,
+					fix: has_fix,
 					wireless: length(wifiData.radios) > 0
 				},
 				ota: {
 					firmware_update: ota_fw_update,
-					hot_updates: ota_hot_updates
+					hot_updates: store_hot_updates
+				},
+				store: {
+					hot_updates: store_hot_updates
+				},
+				fix: {
+					pending_count: fix_pending,
+					critical_count: fix_critical
 				},
 				system: {
 					hostname: trimStr(readfile(sp('/proc/sys/kernel/hostname'))) || 'ZWRT',
