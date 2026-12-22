@@ -177,7 +177,7 @@ return view.extend({
 			var link = document.createElement('link');
 			link.id = 'zwrt-dash-css';
 			link.rel = 'stylesheet';
-			link.href = L.resource('view/zwrt-dash/overview.css') + '?v=2.5.0';
+			link.href = L.resource('view/zwrt-dash/overview.css') + '?v=2.6.0';
 			document.head.appendChild(link);
 		}
 
@@ -199,7 +199,7 @@ return view.extend({
 			'<div class="zd-orb is-ok" data-zd="orb"><span class="zd-orb-core"></span></div>' +
 			'<div class="zd-hero-copy">' +
 			'<h2 class="zd-hero-title" data-zd="headline">正在加载遥测…</h2>' +
-			'<div class="zd-hero-sub" data-zd="subtitle">ZWRT 硬件仪表盘 v2.5</div>' +
+			'<div class="zd-hero-sub" data-zd="subtitle">ZWRT 硬件仪表盘 v2.6</div>' +
 			'</div>' +
 			'</div>' +
 			'<div class="zd-hero-controls">' +
@@ -638,20 +638,32 @@ return view.extend({
 			if (q5Btn) {
 				q5Btn.addEventListener('click', function(ev) {
 					ev.stopPropagation();
-					var btn = this;
-					btn.disabled = true;
-					btn.textContent = '重拨中…';
-					callUplinkAction('fm350_redial').then(function(res) {
-						btn.disabled = false;
-						btn.textContent = '一键重拨';
-						if (window.zwToast)
-							window.zwToast((res && res.ok) ? '已触发 5G 模组重新拨号' : '重拨触发失败', (res && res.ok) ? 'ok' : 'error');
-					}).catch(function() {
-						btn.disabled = false;
-						btn.textContent = '一键重拨';
-					});
+					trigger5gRedial(this);
 				});
 			}
+		}
+
+		function trigger5gRedial(btn) {
+			if (btn) {
+				if (btn.disabled) return;
+				btn.disabled = true;
+				btn.textContent = '重拨中…';
+			}
+			callUplinkAction('fm350_redial').then(function(res) {
+				if (btn) {
+					btn.disabled = false;
+					btn.textContent = '一键重拨';
+				}
+				if (window.zwToast)
+					window.zwToast((res && res.ok) ? '已触发 5G 模组重新拨号' : '重拨触发失败', (res && res.ok) ? 'ok' : 'error');
+			}).catch(function() {
+				if (btn) {
+					btn.disabled = false;
+					btn.textContent = '一键重拨';
+				}
+				if (window.zwToast)
+					window.zwToast('5G 重拨 RPC 调用失败', 'error');
+			});
 		}
 
 		function openWifiQuickModal(targetDevice) {
@@ -1220,6 +1232,59 @@ return view.extend({
 			callSummary().then(function(fresh) {
 				if (fresh && fresh.system) applyData(fresh);
 			}).catch(function() {});
+		}
+
+		function clearQuickHash() {
+			try {
+				if (window.location && /^#zw-/.test(window.location.hash || '') && window.history && typeof window.history.replaceState === 'function')
+					window.history.replaceState(null, '', window.location.pathname + window.location.search);
+			} catch (e) {}
+		}
+
+		function runQuickAction(raw) {
+			if (!root.isConnected || !raw) return;
+			var key = String(raw).replace(/^#?zw-/, '').toLowerCase();
+			if (key === 'wifi') {
+				clearQuickHash();
+				openWifiQuickModal('');
+			} else if (key === 'led') {
+				clearQuickHash();
+				openLedModal();
+			} else if (key === 'redial') {
+				clearQuickHash();
+				trigger5gRedial(root.querySelector('[data-quick-5g="redial"]'));
+			} else if (key === 'probe') {
+				clearQuickHash();
+				var pBtn = root.querySelector('[data-act="net-probe"]');
+				if (pBtn && !pBtn.disabled) pBtn.click();
+			} else if (key === 'ipcheck') {
+				clearQuickHash();
+				var iBtn = root.querySelector('[data-act="ip-check"]');
+				if (iBtn && !iBtn.disabled) iBtn.click();
+			}
+		}
+
+		if (typeof window !== 'undefined') {
+			if (typeof window._zwDashQuickActionCleanup === 'function')
+				window._zwDashQuickActionCleanup();
+			var onCustomQuick = function(ev) {
+				var act = ev && ev.detail && ev.detail.action;
+				if (act) runQuickAction(act);
+			};
+			var onHashQuick = function() {
+				if (window.location && /^#zw-/.test(window.location.hash || ''))
+					runQuickAction(window.location.hash);
+			};
+			window.addEventListener('zwrt:quick-action', onCustomQuick);
+			window.addEventListener('hashchange', onHashQuick);
+			window._zwDashQuickActionCleanup = function() {
+				window.removeEventListener('zwrt:quick-action', onCustomQuick);
+				window.removeEventListener('hashchange', onHashQuick);
+			};
+			if (window.location && /^#zw-/.test(window.location.hash || '')) {
+				var pendingHash = window.location.hash;
+				setTimeout(function() { runQuickAction(pendingHash); }, 120);
+			}
 		}
 
 		poll.add(function() {

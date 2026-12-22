@@ -1610,7 +1610,7 @@ const methods = {
 			}
 
 			return {
-				version: '2.5.0',
+				version: '2.6.0',
 				ts: time(),
 				conntrack: {
 					count: ct.count,

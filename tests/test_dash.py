@@ -29,7 +29,7 @@ class ZwrtDashTests(unittest.TestCase):
     def test_package_layout_makefile_menu_acl_and_assets(self):
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         self.assertIn("PKG_NAME:=luci-app-zwrt-dash", makefile)
-        self.assertIn("PKG_VERSION:=2.5.0", makefile)
+        self.assertIn("PKG_VERSION:=2.6.0", makefile)
         # Guard against ucode regex NUL syntax error on newer ImmortalWrt ucode
         for uc_path in (ROOT / "root").rglob("*.uc"):
             uc_text = uc_path.read_text(encoding="utf-8")
@@ -178,6 +178,9 @@ class ZwrtDashTests(unittest.TestCase):
             "openLedModal",
             "callWifiQuickSet",
             "callLedSet",
+            "trigger5gRedial",
+            "runQuickAction",
+            "zwrt:quick-action",
         ):
             self.assertIn(token, js)
 
@@ -506,7 +509,7 @@ print(sprintf('%J\\n', {{ summary: out, bad, good, pref, probe, wolBad, wolOk, i
             self.assertEqual(res_ap.returncode, 0, res_ap.stderr + res_ap.stdout)
             bundle = json.loads(res_ap.stdout)
             data = bundle["summary"]
-            self.assertEqual(data["version"], "2.5.0")
+            self.assertEqual(data["version"], "2.6.0")
             self.assertTrue(bundle["wGet"]["ok"])
             self.assertNotIn("key", bundle["wGet"]["ifaces"][0], "wifi_quick_get must NEVER return plaintext key")
             self.assertTrue(bundle["wGet"]["ifaces"][0]["has_key"])
