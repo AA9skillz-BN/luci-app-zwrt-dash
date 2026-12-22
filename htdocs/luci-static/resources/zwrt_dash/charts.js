@@ -540,6 +540,7 @@ function renderWifiRadar(container, clients, radios, opts) {
 		'</div>' +
 		'<div class="zd-radar-pills" role="group" aria-label="频段筛选">' + pillsHtml + '</div>' +
 		'</div>' +
+		'<div class="zd-radar-body">' +
 		'<div class="zd-radar-stage">' +
 		'<svg class="zd-radar-svg" viewBox="0 0 320 260" role="img" aria-label="Wi-Fi 客户端信号强度雷达图">' +
 		'<circle class="zd-radar-ring is-outer" cx="160" cy="130" r="104"/>' +
@@ -562,6 +563,7 @@ function renderWifiRadar(container, clients, radios, opts) {
 		'<span class="zd-rf-chip"><i class="zd-rf-dot is-ok"></i>极佳 ≥-55 <strong>' + counts.strong + '</strong></span>' +
 		'<span class="zd-rf-chip"><i class="zd-rf-dot is-good"></i>良好 -55~-70 <strong>' + counts.good + '</strong></span>' +
 		'<span class="zd-rf-chip"><i class="zd-rf-dot is-weak"></i>偏弱 &lt;-70 <strong>' + counts.weak + '</strong></span>' +
+		'</div>' +
 		'</div>';
 
 	var hud = container.querySelector('[data-zd="radar-hud"]');

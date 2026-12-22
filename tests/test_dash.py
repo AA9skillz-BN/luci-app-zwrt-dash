@@ -72,11 +72,16 @@ class ZwrtDashTests(unittest.TestCase):
             ".zd-hm-cell",
             ".zd-hm-cell.is-down",
             ".zd-radar-node",
+            ".zd-radar-body",
             ".zd-ct-donut",
             ".zd-top-cli-row",
+            "min-width: 1px",
+            'html[data-aurora-motion="off"]',
             "prefers-reduced-motion",
         ):
             self.assertIn(css_tok, css)
+        self.assertRegex(css, r"\.zd-quality-host\s*\{[^}]*padding:\s*12px\s+16px\s+14px")
+        self.assertRegex(css, r"\.zd-ct-grid\s*\{[^}]*padding:\s*12px\s+16px\s+14px")
 
         ov_js = (ROOT / "htdocs/luci-static/resources/view/zwrt-dash/overview.js").read_text(encoding="utf-8")
         for tok in (
@@ -220,6 +225,7 @@ class ZwrtDashTests(unittest.TestCase):
         self.assertIn("version: '2.7.0'", uc)
         self.assertIn("protocols", uc)
         self.assertIn("sampled", uc)
+        self.assertIn("length(line) > 0", uc, "ucode fp.read('line') returns empty string '' on EOF")
         self.assertNotIn("(?:", uc, "ucode uses POSIX ERE; PCRE non-capturing groups fail")
 
     @unittest.skipUnless(NODE, "node runtime required")

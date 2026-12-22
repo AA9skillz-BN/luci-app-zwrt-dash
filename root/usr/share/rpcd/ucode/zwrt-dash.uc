@@ -1462,7 +1462,9 @@ function readConntrackStats() {
 	if (fp) {
 		let lines = 0;
 		let line;
-		while (lines < 8000 && (line = fp.read('line')) != null) {
+		while (lines < 8000 && (line = fp.read('line')) != null && length(line) > 0) {
+			if (!length(trimStr(line)))
+				continue;
 			lines++;
 			let is_tcp = index(line, ' tcp ') >= 0;
 			let is_udp = !is_tcp && index(line, ' udp ') >= 0;
