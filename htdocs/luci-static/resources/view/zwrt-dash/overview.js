@@ -177,7 +177,7 @@ return view.extend({
 			var link = document.createElement('link');
 			link.id = 'zwrt-dash-css';
 			link.rel = 'stylesheet';
-			link.href = L.resource('view/zwrt-dash/overview.css') + '?v=2.6.2';
+			link.href = L.resource('view/zwrt-dash/overview.css') + '?v=2.7.0';
 			document.head.appendChild(link);
 		}
 
@@ -253,9 +253,19 @@ return view.extend({
 			'</div>' +
 			'</div>' +
 			'<div class="zd-lanes-host" data-zd="lanes-host"></div>' +
+			'<div class="zd-quality-host" data-zd="quality-host"></div>' +
 			'</div>' +
 
 			'<div class="zd-mid-right" data-zd="mid-right"></div>' +
+			'</section>' +
+
+			'<section class="zd-bento-insights" data-zd="insights-row">' +
+			'<article class="zd-panel zd-radar-panel" data-zd="radar-panel">' +
+			'<div class="zd-radar-host" data-zd="radar-host"></div>' +
+			'</article>' +
+			'<article class="zd-panel zd-ct-panel" data-zd="conntrack-panel">' +
+			'<div class="zd-ct-host" data-zd="conntrack-host"></div>' +
+			'</article>' +
 			'</section>' +
 
 			'<section class="zd-panel zd-clients-panel" data-zd="clients-host"></section>';
@@ -263,6 +273,11 @@ return view.extend({
 		var latestData = null;
 		var latestDerived = null;
 		var pollTick = 0;
+		var radarBand = 'all';
+		var radarBusy = false;
+		var radarDirty = false;
+		var qualityBusy = false;
+		var qualityDirty = false;
 
 		var drawer = zdrawer.createDrawer(root, {
 			onSaveAlias: function(payload) {
@@ -945,6 +960,97 @@ return view.extend({
 			});
 		}
 
+		function renderQuality(data, derived, force) {
+			var qHost = root.querySelector('[data-zd="quality-host"]');
+			if (!qHost) return;
+			if (qualityBusy && !force) {
+				qualityDirty = true;
+				return;
+			}
+			qualityDirty = false;
+			zcharts.renderQualityHeatmap(qHost, derived.qualityHist, { unit: prefs.unit });
+		}
+
+		function renderInsights(data, derived, force) {
+			var row = root.querySelector('[data-zd="insights-row"]');
+			var radarPanel = root.querySelector('[data-zd="radar-panel"]');
+			var radarHost = root.querySelector('[data-zd="radar-host"]');
+			var ctHost = root.querySelector('[data-zd="conntrack-host"]');
+			var radios = (data.wifi && data.wifi.radios) || [];
+			var hasWifi = radios.length > 0;
+
+			if (radarPanel) radarPanel.style.display = hasWifi ? '' : 'none';
+			if (row) row.classList.toggle('is-single', !hasWifi);
+
+			var openClient = function(mac) {
+				if (latestData && latestDerived) {
+					drawer.open('client', mac, latestData, latestDerived, { unit: prefs.unit, imgUrl: imgUrl });
+				}
+			};
+
+			if (hasWifi && radarHost) {
+				if (radarBusy && !force) {
+					radarDirty = true;
+				} else {
+					radarDirty = false;
+					zcharts.renderWifiRadar(radarHost, derived.clients, radios, {
+						bandFilter: radarBand,
+						unit: prefs.unit,
+						lowPower: prefs.low_power,
+						onSelectClient: openClient,
+						onChangeBand: function(nextBand) {
+							radarBand = nextBand || 'all';
+							if (latestData && latestDerived)
+								renderInsights(latestData, latestDerived, true);
+						}
+					});
+				}
+			}
+
+			if (ctHost) {
+				zcharts.renderConntrackInsights(ctHost, data.conntrack, derived.clients, {
+					unit: prefs.unit,
+					onSelectClient: openClient
+				});
+			}
+		}
+
+		var qHostEl = root.querySelector('[data-zd="quality-host"]');
+		if (qHostEl) {
+			qHostEl.addEventListener('mouseenter', function() { qualityBusy = true; });
+			qHostEl.addEventListener('mouseleave', function() {
+				qualityBusy = false;
+				if (qualityDirty && latestData && latestDerived)
+					renderQuality(latestData, latestDerived, true);
+			});
+			qHostEl.addEventListener('focusin', function() { qualityBusy = true; });
+			qHostEl.addEventListener('focusout', function(ev) {
+				if (!qHostEl.contains(ev.relatedTarget)) {
+					qualityBusy = false;
+					if (qualityDirty && latestData && latestDerived)
+						renderQuality(latestData, latestDerived, true);
+				}
+			});
+		}
+
+		var rHostEl = root.querySelector('[data-zd="radar-host"]');
+		if (rHostEl) {
+			rHostEl.addEventListener('mouseenter', function() { radarBusy = true; });
+			rHostEl.addEventListener('mouseleave', function() {
+				radarBusy = false;
+				if (radarDirty && latestData && latestDerived)
+					renderInsights(latestData, latestDerived, true);
+			});
+			rHostEl.addEventListener('focusin', function() { radarBusy = true; });
+			rHostEl.addEventListener('focusout', function(ev) {
+				if (!rHostEl.contains(ev.relatedTarget)) {
+					radarBusy = false;
+					if (radarDirty && latestData && latestDerived)
+						renderInsights(latestData, latestDerived, true);
+				}
+			});
+		}
+
 		function bindTopologyClicks() {
 			var host = root.querySelector('[data-zd="topo-host"]');
 			if (!host) return;
@@ -1104,7 +1210,9 @@ return view.extend({
 			bindTopologyClicks();
 			renderQuickEcoStrip(data);
 			renderCharts(data, derived);
+			renderQuality(data, derived, false);
 			renderMidRight(data, derived);
+			renderInsights(data, derived, false);
 			clientTable.update(derived.clients, prefs.unit);
 			drawer.update(data, derived, { unit: prefs.unit, imgUrl: imgUrl });
 		}

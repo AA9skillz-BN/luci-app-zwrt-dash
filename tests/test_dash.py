@@ -66,9 +66,34 @@ class ZwrtDashTests(unittest.TestCase):
         self.assertEqual(clean_css.count("{"), clean_css.count("}"))
         self.assertIn(':root[data-theme="dark"] .dt-page.zd-page', css)
         self.assertIn("html.dark .dt-page.zd-page", css)
+        for css_tok in (
+            ".zd-bento-insights",
+            ".zd-bento-insights.is-single",
+            ".zd-hm-cell",
+            ".zd-hm-cell.is-down",
+            ".zd-radar-node",
+            ".zd-ct-donut",
+            ".zd-top-cli-row",
+            "prefers-reduced-motion",
+        ):
+            self.assertIn(css_tok, css)
 
         ov_js = (ROOT / "htdocs/luci-static/resources/view/zwrt-dash/overview.js").read_text(encoding="utf-8")
-        for tok in ("?v=2.6.2", "admin/zwrt-store", "admin/system/zwrt-fix", "data.store", "data.fix"):
+        for tok in (
+            "?v=2.7.0",
+            "admin/zwrt-store",
+            "admin/system/zwrt-fix",
+            "data.store",
+            "data.fix",
+            'data-zd="quality-host"',
+            'data-zd="insights-row"',
+            'data-zd="radar-host"',
+            'data-zd="conntrack-host"',
+            "renderQualityHeatmap",
+            "renderWifiRadar",
+            "renderConntrackInsights",
+            "is-single",
+        ):
             self.assertIn(tok, ov_js)
 
         menu = json.loads((ROOT / "root/usr/share/luci/menu.d/luci-app-zwrt-dash.json").read_text(encoding="utf-8"))
