@@ -177,7 +177,7 @@ return view.extend({
 			var link = document.createElement('link');
 			link.id = 'zwrt-dash-css';
 			link.rel = 'stylesheet';
-			link.href = L.resource('view/zwrt-dash/overview.css') + '?v=2.6.0';
+			link.href = L.resource('view/zwrt-dash/overview.css') + '?v=2.6.1';
 			document.head.appendChild(link);
 		}
 
@@ -585,6 +585,38 @@ return view.extend({
 					val: sv.openbox ? (sv.openbox_tun ? '运行中 · TUN' : '运行中') : '未运行',
 					tone: sv.openbox ? 'ok' : 'muted',
 					href: L.url('admin/services/openbox')
+				});
+			}
+			if (caps.behav) {
+				ecoRows.push({
+					label: '终端限速与管控',
+					val: 'HTB 限速 · 时段与配额',
+					tone: 'info',
+					href: L.url('admin/network/zwrt-behav')
+				});
+			}
+			if (caps.pbr) {
+				ecoRows.push({
+					label: '策略路由分流',
+					val: '多上行 fwmark · 域名分流',
+					tone: 'info',
+					href: L.url('admin/network/zwrt-pbr')
+				});
+			}
+			if (caps.files) {
+				ecoRows.push({
+					label: '文件与共享',
+					val: '流式传输 · ksmbd SMB3',
+					tone: 'info',
+					href: L.url('admin/system/zwrt-files')
+				});
+			}
+			if (caps.ai) {
+				ecoRows.push({
+					label: 'AI 运维诊断',
+					val: '零常驻脱敏诊断抽屉',
+					tone: 'info',
+					href: L.url('admin/system/zwrt-ai')
 				});
 			}
 			if (caps.ota) {

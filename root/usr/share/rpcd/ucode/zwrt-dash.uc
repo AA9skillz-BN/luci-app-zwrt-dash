@@ -1530,6 +1530,11 @@ const methods = {
 			let has_openbox = access(sp('/etc/init.d/openbox')) != null;
 			let has_openclash = access(sp('/etc/init.d/openclash')) != null;
 			let has_zwrt_theme = access(sp('/usr/share/luci/menu.d/luci-theme-zwrt.json')) != null;
+			let has_wizard = access(sp('/usr/share/luci/menu.d/luci-app-zwrt-wizard.json')) != null;
+			let has_behav = access(sp('/usr/share/luci/menu.d/luci-app-zwrt-behav.json')) != null;
+			let has_files = access(sp('/usr/share/luci/menu.d/luci-app-zwrt-files.json')) != null;
+			let has_pbr = access(sp('/usr/share/luci/menu.d/luci-app-zwrt-pbr.json')) != null;
+			let has_ai = access(sp('/usr/share/luci/menu.d/luci-app-zwrt-ai.json')) != null;
 
 			let fm_dev = has_modem ? (u.get('network', 'fm350', 'device') || 'eth2') : '';
 			let wan = readWanSummary(board_name, fm_dev);
@@ -1610,7 +1615,7 @@ const methods = {
 			}
 
 			return {
-				version: '2.6.0',
+				version: '2.6.1',
 				ts: time(),
 				conntrack: {
 					count: ct.count,
@@ -1627,6 +1632,11 @@ const methods = {
 					openbox: has_openbox,
 					openclash: has_openclash,
 					zwrt_theme: has_zwrt_theme,
+					wizard: has_wizard,
+					behav: has_behav,
+					files: has_files,
+					pbr: has_pbr,
+					ai: has_ai,
 					wireless: length(wifiData.radios) > 0
 				},
 				ota: {

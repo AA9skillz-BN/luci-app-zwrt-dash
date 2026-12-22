@@ -411,9 +411,11 @@ function evaluateHealth(data, derived) {
 		attention.push({ kind: diskState, text: 'Overlay 存储空间紧张 (' + diskPct + '%)' });
 	cards.push({
 		id: 'storage',
-		title: '存储与加速',
+		title: caps.files ? '存储与文件' : '存储与加速',
 		state: diskState,
-		action: caps.turboacc ? { type: 'link', path: caps.turboacc_path } : { type: 'drawer', kind: 'device' },
+		action: caps.files
+			? { type: 'link', path: 'admin/system/zwrt-files' }
+			: (caps.turboacc ? { type: 'link', path: caps.turboacc_path } : { type: 'drawer', kind: 'device' }),
 		kind: 'storage'
 	});
 

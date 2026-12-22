@@ -29,7 +29,7 @@ class ZwrtDashTests(unittest.TestCase):
     def test_package_layout_makefile_menu_acl_and_assets(self):
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         self.assertIn("PKG_NAME:=luci-app-zwrt-dash", makefile)
-        self.assertIn("PKG_VERSION:=2.6.0", makefile)
+        self.assertIn("PKG_VERSION:=2.6.1", makefile)
         # Guard against ucode regex NUL syntax error on newer ImmortalWrt ucode
         for uc_path in (ROOT / "root").rglob("*.uc"):
             uc_text = uc_path.read_text(encoding="utf-8")
@@ -237,6 +237,13 @@ assert.strictEqual(d1.clients[0]._exp.score, 100);
 assert.ok(d1.clients[1]._exp.score < 70);
 const ins = zmodel.computeRadioInsight(basePayload.wifi.radios[0], d1.clients, 0, 0);
 assert.strictEqual(ins.tone, 'warn');
+const storageFallback = d1.health.cards.find(c => c.id === 'storage');
+assert.strictEqual(storageFallback.action.path, 'admin/network/zwrt-turboacc');
+const withFiles = JSON.parse(JSON.stringify(basePayload));
+withFiles.capabilities.files = true;
+const dFiles = store.ingest(withFiles);
+const storageFiles = dFiles.health.cards.find(c => c.id === 'storage');
+assert.strictEqual(storageFiles.action.path, 'admin/system/zwrt-files');
 console.log('NODE_LOGIC_OK');
 """
         res = subprocess.run([NODE, "-e", script], capture_output=True, text=True)
@@ -375,6 +382,11 @@ export function cursor() {
                     "sys/class/thermal/thermal_zone0/type": "cpu_thermal\n",
                     "usr/share/luci/menu.d/luci-app-zwrt-ota.json": "{}\n",
                     "usr/share/luci/menu.d/luci-app-zwrt-turboacc.json": "{}\n",
+                    "usr/share/luci/menu.d/luci-app-zwrt-wizard.json": "{}\n",
+                    "usr/share/luci/menu.d/luci-app-zwrt-behav.json": "{}\n",
+                    "usr/share/luci/menu.d/luci-app-zwrt-files.json": "{}\n",
+                    "usr/share/luci/menu.d/luci-app-zwrt-pbr.json": "{}\n",
+                    "usr/share/luci/menu.d/luci-app-zwrt-ai.json": "{}\n",
                     "etc/config/zwrt_dash": "config prefs 'ui'\n\toption unit 'bits'\n",
                     tag_file.lstrip("/"): tag_val + "\n",
                 }
@@ -509,7 +521,12 @@ print(sprintf('%J\\n', {{ summary: out, bad, good, pref, probe, wolBad, wolOk, i
             self.assertEqual(res_ap.returncode, 0, res_ap.stderr + res_ap.stdout)
             bundle = json.loads(res_ap.stdout)
             data = bundle["summary"]
-            self.assertEqual(data["version"], "2.6.0")
+            self.assertEqual(data["version"], "2.6.1")
+            self.assertTrue(data["capabilities"]["wizard"])
+            self.assertTrue(data["capabilities"]["behav"])
+            self.assertTrue(data["capabilities"]["files"])
+            self.assertTrue(data["capabilities"]["pbr"])
+            self.assertTrue(data["capabilities"]["ai"])
             self.assertTrue(bundle["wGet"]["ok"])
             self.assertNotIn("key", bundle["wGet"]["ifaces"][0], "wifi_quick_get must NEVER return plaintext key")
             self.assertTrue(bundle["wGet"]["ifaces"][0]["has_key"])
