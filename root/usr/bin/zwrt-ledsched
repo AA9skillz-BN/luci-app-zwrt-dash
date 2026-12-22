@@ -1,0 +1,205 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# zwrt-ledsched — Zero-resident LED night blackout scheduler for ZWRT Dashboard.
+# Triggered by procd (on zwrt_dash / system UCI commit) and cron (only when enabled).
+# Manual override ('on' | 'off') always takes priority until cleared ('auto').
+
+set -u
+
+SYSROOT="${ZWRT_DASH_SYSROOT:-}"
+LED_DIR="${SYSROOT}/sys/class/leds"
+SNAP_FILE="${SYSROOT}/tmp/zwrt-ledsched-snap"
+STATE_FILE="${SYSROOT}/tmp/zwrt-ledsched.state"
+CRON_FILE="${SYSROOT}/etc/crontabs/root"
+CRON_TAG="# zwrt-ledsched"
+CRON_LINE="* * * * * /usr/bin/zwrt-ledsched tick >/dev/null 2>&1 ${CRON_TAG}"
+
+uci_get() {
+	if [ -n "$SYSROOT" ] && [ -f "${SYSROOT}/etc/config/zwrt_dash" ]; then
+		awk -v key="$1" '
+			$1 == "config" && $2 == "ledsched" { in_sec = 1; next }
+			$1 == "config" { in_sec = 0 }
+			in_sec && $1 == "option" && $2 == key {
+				v = $3; gsub(/^'\''|'\''$/, "", v); print v; exit
+			}
+		' "${SYSROOT}/etc/config/zwrt_dash"
+	else
+		uci -q get "zwrt_dash.led.$1" 2>/dev/null || true
+	fi
+}
+
+valid_hhmm() {
+	case "$1" in
+		[0-2][0-9]:[0-5][0-9])
+			local h="${1%:*}"
+			[ "${h#0}" -le 23 ] 2>/dev/null || [ "$h" = "00" ]
+			;;
+		*) return 1 ;;
+	esac
+}
+
+hhmm_to_min() {
+	local h="${1%:*}" m="${1#*:}"
+	h="${h#0}"; [ -z "$h" ] && h=0
+	m="${m#0}"; [ -z "$m" ] && m=0
+	echo $((h * 60 + m))
+}
+
+in_blackout_window() {
+	local start="$1" end="$2" now_hhmm="${3:-$(date +%H:%M)}"
+	valid_hhmm "$start" || return 1
+	valid_hhmm "$end" || return 1
+	[ "$start" = "$end" ] && return 1
+	local s e n
+	s=$(hhmm_to_min "$start")
+	e=$(hhmm_to_min "$end")
+	n=$(hhmm_to_min "$now_hhmm")
+	if [ "$s" -lt "$e" ]; then
+		[ "$n" -ge "$s" ] && [ "$n" -lt "$e" ]
+	else
+		[ "$n" -ge "$s" ] || [ "$n" -lt "$e" ]
+	fi
+}
+
+count_leds() {
+	local n=0 d
+	[ -d "$LED_DIR" ] || { echo 0; return; }
+	for d in "$LED_DIR"/*; do
+		[ -e "$d" ] || continue
+		n=$((n + 1))
+	done
+	echo "$n"
+}
+
+save_snapshot() {
+	[ -f "$SNAP_FILE" ] && return 0
+	[ -d "$LED_DIR" ] || return 0
+	mkdir -p "$(dirname "$SNAP_FILE")" 2>/dev/null || true
+	: > "$SNAP_FILE"
+	local d name trig br
+	for d in "$LED_DIR"/*; do
+		[ -e "$d" ] || continue
+		name=$(basename "$d")
+		trig="none"
+		if [ -r "$d/trigger" ]; then
+			trig=$(sed -n 's/.*\[\([^]]*\)\].*/\1/p' "$d/trigger" 2>/dev/null | head -n 1)
+			[ -n "$trig" ] || trig="none"
+		fi
+		br="0"
+		[ -r "$d/brightness" ] && br=$(cat "$d/brightness" 2>/dev/null | tr -d '\r\n')
+		printf '%s\t%s\t%s\n' "$name" "$trig" "${br:-0}" >> "$SNAP_FILE"
+	done
+}
+
+apply_dark() {
+	[ -d "$LED_DIR" ] || return 0
+	save_snapshot
+	local d
+	for d in "$LED_DIR"/*; do
+		[ -e "$d" ] || continue
+		[ -w "$d/trigger" ] && printf 'none' > "$d/trigger" 2>/dev/null || true
+		[ -w "$d/brightness" ] && printf '0' > "$d/brightness" 2>/dev/null || true
+	done
+	mkdir -p "$(dirname "$STATE_FILE")" 2>/dev/null || true
+	printf 'dark\n' > "$STATE_FILE"
+}
+
+apply_restore() {
+	[ -d "$LED_DIR" ] || return 0
+	if [ -s "$SNAP_FILE" ]; then
+		while IFS="$(printf '\t')" read -r name trig br; do
+			[ -n "$name" ] || continue
+			local d="$LED_DIR/$name"
+			[ -e "$d" ] || continue
+			if [ -n "$trig" ] && [ -w "$d/trigger" ]; then
+				printf '%s' "$trig" > "$d/trigger" 2>/dev/null || true
+			fi
+			if [ -n "$br" ] && [ -w "$d/brightness" ]; then
+				printf '%s' "$br" > "$d/brightness" 2>/dev/null || true
+			fi
+		done < "$SNAP_FILE"
+		rm -f "$SNAP_FILE"
+	elif [ -z "$SYSROOT" ] && [ -x /etc/init.d/led ]; then
+		/etc/init.d/led restart >/dev/null 2>&1 || true
+	else
+		local d max_b
+		for d in "$LED_DIR"/*; do
+			[ -e "$d" ] || continue
+			max_b="1"
+			[ -r "$d/max_brightness" ] && max_b=$(cat "$d/max_brightness" 2>/dev/null | tr -d '\r\n')
+			[ -w "$d/brightness" ] && printf '%s' "${max_b:-1}" > "$d/brightness" 2>/dev/null || true
+		done
+	fi
+	mkdir -p "$(dirname "$STATE_FILE")" 2>/dev/null || true
+	printf 'lit\n' > "$STATE_FILE"
+}
+
+sync_cron() {
+	local enabled
+	enabled=$(uci_get enabled)
+	mkdir -p "$(dirname "$CRON_FILE")" 2>/dev/null || true
+	[ -f "$CRON_FILE" ] || : > "$CRON_FILE"
+	local tmp="${CRON_FILE}.zwrt.$$"
+	grep -v "$CRON_TAG" "$CRON_FILE" > "$tmp" 2>/dev/null || : > "$tmp"
+	if [ "$enabled" = "1" ]; then
+		printf '%s\n' "$CRON_LINE" >> "$tmp"
+	fi
+	mv -f "$tmp" "$CRON_FILE"
+	if [ -z "$SYSROOT" ] && [ -x /etc/init.d/cron ]; then
+		/etc/init.d/cron reload >/dev/null 2>&1 || true
+	fi
+}
+
+do_apply() {
+	local now_override="${1:-}"
+	local enabled start end ov want_dark=0
+	enabled=$(uci_get enabled)
+	start=$(uci_get start_time); [ -n "$start" ] || start="23:00"
+	end=$(uci_get end_time); [ -n "$end" ] || end="07:00"
+	ov=$(uci_get manual_override)
+
+	if [ "$ov" = "off" ]; then
+		want_dark=1
+	elif [ "$ov" = "on" ]; then
+		want_dark=0
+	elif [ "$enabled" = "1" ] && in_blackout_window "$start" "$end" "$now_override"; then
+		want_dark=1
+	else
+		want_dark=0
+	fi
+
+	local cur=""
+	[ -r "$STATE_FILE" ] && cur=$(cat "$STATE_FILE" 2>/dev/null | tr -d '\r\n')
+	if [ "$want_dark" = "1" ]; then
+		apply_dark
+	elif [ "$cur" = "dark" ] || [ -f "$SNAP_FILE" ] || [ "$ov" = "on" ]; then
+		apply_restore
+	fi
+}
+
+cmd="${1:-apply}"
+case "$cmd" in
+	apply|tick)
+		do_apply "${2:-}"
+		;;
+	sync-cron)
+		sync_cron
+		;;
+	status)
+		cnt=$(count_leds)
+		en=$(uci_get enabled); [ "$en" = "1" ] && en_j="true" || en_j="false"
+		st=$(uci_get start_time); [ -n "$st" ] || st="23:00"
+		et=$(uci_get end_time); [ -n "$et" ] || et="07:00"
+		ov=$(uci_get manual_override)
+		dark_j="false"
+		[ -r "$STATE_FILE" ] && [ "$(cat "$STATE_FILE" 2>/dev/null | tr -d '\r\n')" = "dark" ] && dark_j="true"
+		inw_j="false"
+		in_blackout_window "$st" "$et" "${2:-}" && inw_j="true"
+		printf '{"ok":true,"supported":%s,"led_count":%d,"enabled":%s,"start_time":"%s","end_time":"%s","manual_override":"%s","is_dark":%s,"in_window":%s}\n' \
+			"$([ "$cnt" -gt 0 ] && echo true || echo false)" "$cnt" "$en_j" "$st" "$et" "$ov" "$dark_j" "$inw_j"
+		;;
+	*)
+		echo "Usage: $0 {apply|tick|sync-cron|status}" >&2
+		exit 2
+		;;
+esac

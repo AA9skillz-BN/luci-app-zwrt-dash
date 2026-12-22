@@ -1610,7 +1610,7 @@ const methods = {
 			}
 
 			return {
-				version: '2.4.0',
+				version: '2.5.0',
 				ts: time(),
 				conntrack: {
 					count: ct.count,
@@ -2007,6 +2007,198 @@ const methods = {
 				proxy: { ok: pOk, ip: proxyIp },
 				split_active: dOk && pOk && directIp != proxyIp
 			};
+		}
+	},
+
+	wifi_quick_get: {
+		call: function() {
+			let u = cursor();
+			let devBand = {};
+			try {
+				u.foreach('wireless', 'wifi-device', (s) => {
+					let dev = s['.name'];
+					if (!dev) return;
+					let bk = lc(s.band || '');
+					if (!bk) bk = (int(s.channel || 0) > 14) ? '5g' : '2g';
+					devBand[dev] = bandLabel(bk, null);
+				});
+			} catch (e) {}
+
+			let ifaces = [];
+			try {
+				u.foreach('wireless', 'wifi-iface', (s) => {
+					let sec = s['.name'];
+					if (!sec) return;
+					if (s.mode && s.mode != 'ap') return;
+					push(ifaces, {
+						section: sec,
+						device: s.device || '',
+						band: devBand[s.device] || 'Wi-Fi',
+						ssid: s.ssid || '',
+						encryption: s.encryption || 'none',
+						disabled: s.disabled == '1',
+						hidden: s.hidden == '1',
+						has_key: length(s.key || '') > 0
+					});
+				});
+			} catch (e) {}
+			return { ok: true, ifaces };
+		}
+	},
+
+	wifi_quick_set: {
+		args: {
+			section: 'string',
+			ssid: 'string',
+			key: 'string',
+			hidden: true,
+			disabled: true
+		},
+		call: function(req) {
+			let args = (req && req.args) || {};
+			let sec = trimStr(args.section || '');
+			if (!sec || !match(sec, /^[a-zA-Z0-9_]+$/))
+				return { ok: false, error: 'invalid_section' };
+
+			let ssid = trimStr(args.ssid || '');
+			if (length(ssid) < 1 || length(ssid) > 32 || match(ssid, /[\r\n\t]/))
+				return { ok: false, error: 'invalid_ssid' };
+
+			let key = (args.key != null) ? ('' + args.key) : '';
+			if (length(key) > 0 && (length(key) < 8 || length(key) > 63 || match(key, /[\r\n]/)))
+				return { ok: false, error: 'invalid_key' };
+
+			let u = cursor();
+			let found = false;
+			let curEnc = 'none';
+			try {
+				u.foreach('wireless', 'wifi-iface', (s) => {
+					if (s['.name'] == sec) {
+						found = true;
+						curEnc = s.encryption || 'none';
+					}
+				});
+			} catch (e) {}
+			if (!found)
+				return { ok: false, error: 'section_not_found' };
+
+			try {
+				u.set('wireless', sec, 'ssid', ssid);
+				u.set('wireless', sec, 'hidden', args.hidden ? '1' : '0');
+				u.set('wireless', sec, 'disabled', args.disabled ? '1' : '0');
+				if (length(key) > 0) {
+					u.set('wireless', sec, 'key', key);
+					if (!curEnc || curEnc == 'none')
+						u.set('wireless', sec, 'encryption', 'psk2');
+				}
+				u.commit('wireless');
+			} catch (e) {
+				return { ok: false, error: 'uci_commit_failed' };
+			}
+
+			if (!SYSROOT)
+				runCmd('(sleep 1; wifi reload) >/dev/null 2>&1 &');
+
+			return {
+				ok: true,
+				section: sec,
+				ssid,
+				key_updated: length(key) > 0,
+				hidden: !!args.hidden,
+				disabled: !!args.disabled,
+				method: SYSROOT ? 'mock' : 'wifi_reload'
+			};
+		}
+	},
+
+	led_status: {
+		call: function() {
+			let u = cursor();
+			let enabled = (u.get('zwrt_dash', 'led', 'enabled') == '1');
+			let startTime = u.get('zwrt_dash', 'led', 'start_time') || '23:00';
+			let endTime = u.get('zwrt_dash', 'led', 'end_time') || '07:00';
+			let manualOv = u.get('zwrt_dash', 'led', 'manual_override') || '';
+			let leds = lsdir(sp('/sys/class/leds')) || [];
+			let stRaw = trimStr(readfile(sp('/tmp/zwrt-ledsched.state')) || '');
+			let isDark = (stRaw == 'dark') || (manualOv == 'off');
+			return {
+				ok: true,
+				supported: length(leds) > 0,
+				led_count: length(leds),
+				enabled,
+				start_time: startTime,
+				end_time: endTime,
+				manual_override: manualOv,
+				is_dark: isDark
+			};
+		}
+	},
+
+	led_set: {
+		args: {
+			enabled: true,
+			start_time: 'string',
+			end_time: 'string',
+			manual_override: 'string'
+		},
+		call: function(req) {
+			let args = (req && req.args) || {};
+			let startTime = trimStr(args.start_time || '23:00');
+			let endTime = trimStr(args.end_time || '07:00');
+			let hhmmRe = /^([01][0-9]|2[0-3]):[0-5][0-9]$/;
+			if (!match(startTime, hhmmRe) || !match(endTime, hhmmRe))
+				return { ok: false, error: 'invalid_time' };
+
+			let ov = trimStr(args.manual_override || '');
+			if (ov != '' && ov != 'on' && ov != 'off')
+				return { ok: false, error: 'invalid_override' };
+
+			ensureConfigFile();
+			let u = cursor();
+			try {
+				u.set('zwrt_dash', 'led', 'ledsched');
+				u.set('zwrt_dash', 'led', 'enabled', args.enabled ? '1' : '0');
+				u.set('zwrt_dash', 'led', 'start_time', startTime);
+				u.set('zwrt_dash', 'led', 'end_time', endTime);
+				u.set('zwrt_dash', 'led', 'manual_override', ov);
+				u.commit('zwrt_dash');
+			} catch (e) {
+				return { ok: false, error: 'uci_commit_failed' };
+			}
+
+			if (!SYSROOT && access('/usr/bin/zwrt-ledsched') != null)
+				runCmd('/usr/bin/zwrt-ledsched sync-cron >/dev/null 2>&1; /usr/bin/zwrt-ledsched apply >/dev/null 2>&1');
+
+			return {
+				ok: true,
+				enabled: !!args.enabled,
+				start_time: startTime,
+				end_time: endTime,
+				manual_override: ov,
+				method: SYSROOT ? 'mock' : 'ledsched'
+			};
+		}
+	},
+
+	uplink_action: {
+		args: {
+			action: 'string'
+		},
+		call: function(req) {
+			let args = (req && req.args) || {};
+			let act = trimStr(args.action || '');
+			if (act != 'wan_reconnect' && act != 'fm350_redial')
+				return { ok: false, error: 'invalid_action' };
+
+			if (SYSROOT)
+				return { ok: true, action: act, method: 'mock' };
+
+			if (act == 'wan_reconnect') {
+				runCmd('(ifup wan) >/dev/null 2>&1 &');
+			} else {
+				runCmd('(ubus call luci.fm350 reconnect "{}" || ifup fm350) >/dev/null 2>&1 &');
+			}
+			return { ok: true, action: act, method: 'live' };
 		}
 	}
 };

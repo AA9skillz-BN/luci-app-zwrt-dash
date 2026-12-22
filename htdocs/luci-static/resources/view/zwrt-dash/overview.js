@@ -2,6 +2,7 @@
 'require view';
 'require rpc';
 'require poll';
+'require ui';
 'require zwrt_dash.fmt as zfmt';
 'require zwrt_dash.model as zmodel';
 'require zwrt_dash.charts as zcharts';
@@ -64,6 +65,39 @@ var callBlockClient = rpc.declare({
 var callIpCheck = rpc.declare({
 	object: 'luci.zwrt_dash',
 	method: 'ip_check',
+	expect: {}
+});
+
+var callWifiQuickGet = rpc.declare({
+	object: 'luci.zwrt_dash',
+	method: 'wifi_quick_get',
+	expect: {}
+});
+
+var callWifiQuickSet = rpc.declare({
+	object: 'luci.zwrt_dash',
+	method: 'wifi_quick_set',
+	params: [ 'section', 'ssid', 'key', 'hidden', 'disabled' ],
+	expect: {}
+});
+
+var callLedStatus = rpc.declare({
+	object: 'luci.zwrt_dash',
+	method: 'led_status',
+	expect: {}
+});
+
+var callLedSet = rpc.declare({
+	object: 'luci.zwrt_dash',
+	method: 'led_set',
+	params: [ 'enabled', 'start_time', 'end_time', 'manual_override' ],
+	expect: {}
+});
+
+var callUplinkAction = rpc.declare({
+	object: 'luci.zwrt_dash',
+	method: 'uplink_action',
+	params: [ 'action' ],
 	expect: {}
 });
 
@@ -143,7 +177,7 @@ return view.extend({
 			var link = document.createElement('link');
 			link.id = 'zwrt-dash-css';
 			link.rel = 'stylesheet';
-			link.href = L.resource('view/zwrt-dash/overview.css') + '?v=2.4.0';
+			link.href = L.resource('view/zwrt-dash/overview.css') + '?v=2.5.0';
 			document.head.appendChild(link);
 		}
 
@@ -165,13 +199,14 @@ return view.extend({
 			'<div class="zd-orb is-ok" data-zd="orb"><span class="zd-orb-core"></span></div>' +
 			'<div class="zd-hero-copy">' +
 			'<h2 class="zd-hero-title" data-zd="headline">正在加载遥测…</h2>' +
-			'<div class="zd-hero-sub" data-zd="subtitle">ZWRT 硬件仪表盘 v2.4</div>' +
+			'<div class="zd-hero-sub" data-zd="subtitle">ZWRT 硬件仪表盘 v2.5</div>' +
 			'</div>' +
 			'</div>' +
 			'<div class="zd-hero-controls">' +
 			'<span class="zd-live-pill" data-zd="live-pill"><i class="zd-live-dot"></i><span>实时刷新</span></span>' +
 			'<button type="button" class="zd-ctrl-btn" data-act="net-probe" title="手动一键检测网关、国内 DNS 与国际出口延迟">延迟体检</button>' +
 			'<button type="button" class="zd-ctrl-btn" data-act="ip-check" title="按需一键检测国内直连与国际/代理出口 IP 分流状态">出口分流</button>' +
+			'<button type="button" class="zd-ctrl-btn" data-act="led-sched" title="夜间 LED 定时熄灯与手动开关">夜间熄灯</button>' +
 			'<div class="zd-seg-ctrl" role="group" aria-label="速率单位">' +
 			'<button type="button" data-act="unit" data-val="bits">bps</button>' +
 			'<button type="button" data-act="unit" data-val="bytes">B/s</button>' +
@@ -472,7 +507,10 @@ return view.extend({
 						'<div class="zd-insight is-' + insight.tone + '"><span class="zd-insight-i">i</span><span>' + zfmt.escHtml(insight.text) + '</span></div>' +
 						'<div class="zd-rcard-foot">' +
 						'<div class="zd-rcard-devs">' + (devIcons || '<span class="zd-muted-tiny">暂无设备</span>') + '</div>' +
+						'<div class="zd-rcard-factions">' +
+						'<button type="button" class="zd-qbtn-inline" data-quick-wifi="' + zfmt.escHtml(r.device) + '">快捷改密</button>' +
 						'<a class="zd-foot-link" href="' + L.url('admin/network/wireless') + '">射频设置 ›</a>' +
+						'</div>' +
 						'</div>' +
 						'</article>';
 				}
@@ -506,7 +544,10 @@ return view.extend({
 					'</div>' +
 					'<div class="zd-rcard-foot">' +
 					'<span class="zd-muted-tiny">USB ' + zfmt.escHtml(fm.usb_speed ? (fm.usb_speed + 'M') : '--') + (fm.ipv4 ? (' · ' + fm.ipv4) : '') + '</span>' +
+					'<div class="zd-rcard-factions">' +
+					'<button type="button" class="zd-qbtn-inline" data-quick-5g="redial">一键重拨</button>' +
 					'<a class="zd-foot-link" href="' + L.url('admin/modem/fm350/overview') + '">5G 设置 ›</a>' +
+					'</div>' +
 					'</div>' +
 					'</article>';
 			}
@@ -584,6 +625,203 @@ return view.extend({
 					drawer.open(kind, id, latestData, latestDerived, { unit: prefs.unit, imgUrl: imgUrl });
 				});
 			}
+
+			var qwBtns = host.querySelectorAll('[data-quick-wifi]');
+			for (var w = 0; w < qwBtns.length; w++) {
+				qwBtns[w].addEventListener('click', function(ev) {
+					ev.stopPropagation();
+					openWifiQuickModal(this.getAttribute('data-quick-wifi') || '');
+				});
+			}
+
+			var q5Btn = host.querySelector('[data-quick-5g="redial"]');
+			if (q5Btn) {
+				q5Btn.addEventListener('click', function(ev) {
+					ev.stopPropagation();
+					var btn = this;
+					btn.disabled = true;
+					btn.textContent = '重拨中…';
+					callUplinkAction('fm350_redial').then(function(res) {
+						btn.disabled = false;
+						btn.textContent = '一键重拨';
+						if (window.zwToast)
+							window.zwToast((res && res.ok) ? '已触发 5G 模组重新拨号' : '重拨触发失败', (res && res.ok) ? 'ok' : 'error');
+					}).catch(function() {
+						btn.disabled = false;
+						btn.textContent = '一键重拨';
+					});
+				});
+			}
+		}
+
+		function openWifiQuickModal(targetDevice) {
+			callWifiQuickGet().then(function(res) {
+				var list = (res && res.ifaces) || [];
+				var filtered = targetDevice ? list.filter(function(x) { return x.device === targetDevice; }) : list;
+				var active = filtered[0] || list[0];
+				if (!active) {
+					ui.showModal('Wi-Fi 快捷设置', [
+						E('p', {}, '未检测到可编辑的无线 AP 接口。'),
+						E('div', { 'class': 'right' }, [ E('button', { 'class': 'btn', 'click': ui.hideModal }, '关闭') ])
+					]);
+					return;
+				}
+				var cur = active;
+				var selEl = E('select', { 'class': 'cbi-input-select' }, list.map(function(item) {
+					return E('option', { 'value': item.section, 'selected': item.section === cur.section ? 'selected' : null },
+						item.band + ' · ' + (item.ssid || item.section));
+				}));
+				var ssidInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'maxlength': '32', 'value': cur.ssid || '', 'placeholder': '输入新的 Wi-Fi 名称' });
+				var keyInp = E('input', { 'type': 'password', 'class': 'cbi-input-text', 'maxlength': '63', 'autocomplete': 'new-password', 'placeholder': cur.has_key ? '留空保持原密码不变（8–63 位）' : '输入新密码（8–63 位，留空则不设密码）' });
+				var hiddenCb = E('input', { 'type': 'checkbox', 'checked': cur.hidden ? 'checked' : null });
+				var enabledCb = E('input', { 'type': 'checkbox', 'checked': !cur.disabled ? 'checked' : null });
+				var msgEl = E('div', { 'class': 'zd-qmodal-msg' }, '');
+
+				selEl.addEventListener('change', function() {
+					var found = list.filter(function(x) { return x.section === selEl.value; })[0];
+					if (!found) return;
+					cur = found;
+					ssidInp.value = cur.ssid || '';
+					keyInp.value = '';
+					keyInp.placeholder = cur.has_key ? '留空保持原密码不变（8–63 位）' : '输入新密码（8–63 位）';
+					hiddenCb.checked = !!cur.hidden;
+					enabledCb.checked = !cur.disabled;
+					msgEl.textContent = '';
+				});
+
+				var saveBtn = E('button', {
+					'type': 'button',
+					'class': 'btn cbi-button cbi-button-apply',
+					'click': function() {
+						var ssid = (ssidInp.value || '').trim();
+						var key = keyInp.value || '';
+						if (!ssid || ssid.length > 32) {
+							msgEl.textContent = 'Wi-Fi 名称长度需为 1–32 字符';
+							return;
+						}
+						if (key.length > 0 && (key.length < 8 || key.length > 63)) {
+							msgEl.textContent = '新密码长度需为 8–63 位（留空则保持原密码）';
+							return;
+						}
+						saveBtn.disabled = true;
+						saveBtn.textContent = '保存中…';
+						callWifiQuickSet(cur.section, ssid, key, !!hiddenCb.checked, !enabledCb.checked).then(function(r) {
+							if (!r || !r.ok) {
+								saveBtn.disabled = false;
+								saveBtn.textContent = '保存并重载 Wi-Fi';
+								msgEl.textContent = '保存失败：' + ((r && r.error) || '未知错误');
+								return;
+							}
+							ui.hideModal();
+							if (window.zwToast) window.zwToast('Wi-Fi 配置已保存，正在重载射频…', 'ok');
+							setTimeout(function() {
+								callSummary().then(function(fresh) { if (fresh && fresh.system) applyData(fresh); }).catch(function() {});
+							}, 2200);
+						}).catch(function() {
+							saveBtn.disabled = false;
+							saveBtn.textContent = '保存并重载 Wi-Fi';
+							msgEl.textContent = 'RPC 调用失败';
+						});
+					}
+				}, '保存并重载 Wi-Fi');
+
+				ui.showModal('Wi-Fi 快捷改密与开关', [
+					E('div', { 'class': 'zd-qmodal-form' }, [
+						E('div', { 'class': 'zd-qmodal-row' }, [ E('label', {}, '选择射频接口'), selEl ]),
+						E('div', { 'class': 'zd-qmodal-row' }, [ E('label', {}, 'Wi-Fi 名称 (SSID)'), ssidInp ]),
+						E('div', { 'class': 'zd-qmodal-row' }, [ E('label', {}, '修改密码'), keyInp ]),
+						E('div', { 'class': 'zd-qmodal-switches' }, [
+							E('label', { 'class': 'cbi-checkbox' }, [ enabledCb, E('span', {}, '启用此无线网络') ]),
+							E('label', { 'class': 'cbi-checkbox' }, [ hiddenCb, E('span', {}, '隐藏 SSID 广播') ])
+						]),
+						E('p', { 'class': 'zd-qmodal-hint' }, '出于安全考虑，只读接口不会回传明文密码；密码栏留空即保持现有密码不变。'),
+						msgEl
+					]),
+					E('div', { 'class': 'right' }, [
+						E('button', { 'type': 'button', 'class': 'btn', 'click': ui.hideModal }, '取消'),
+						' ',
+						saveBtn
+					])
+				]);
+			});
+		}
+
+		function openLedModal() {
+			callLedStatus().then(function(st) {
+				var cur = st || { enabled: false, start_time: '23:00', end_time: '07:00', manual_override: '', is_dark: false, led_count: 0 };
+				var enCb = E('input', { 'type': 'checkbox', 'checked': cur.enabled ? 'checked' : null });
+				var startInp = E('input', { 'type': 'time', 'class': 'cbi-input-text', 'value': cur.start_time || '23:00' });
+				var endInp = E('input', { 'type': 'time', 'class': 'cbi-input-text', 'value': cur.end_time || '07:00' });
+				var ovVal = cur.manual_override || '';
+				var msgEl = E('div', { 'class': 'zd-qmodal-msg' }, '');
+
+				var ovBtns = [
+					{ id: '', label: '恢复定时' },
+					{ id: 'on', label: '立即常亮' },
+					{ id: 'off', label: '立即全灭' }
+				].map(function(opt) {
+					var b = E('button', {
+						'type': 'button',
+						'class': 'zd-qmodal-seg-btn' + (ovVal === opt.id ? ' is-active' : ''),
+						'data-ov': opt.id,
+						'click': function() {
+							ovVal = opt.id;
+							ovBtns.forEach(function(x) { x.classList.toggle('is-active', x.getAttribute('data-ov') === ovVal); });
+						}
+					}, opt.label);
+					return b;
+				});
+
+				var saveBtn = E('button', {
+					'type': 'button',
+					'class': 'btn cbi-button cbi-button-apply',
+					'click': function() {
+						var s = (startInp.value || '23:00').slice(0, 5);
+						var e = (endInp.value || '07:00').slice(0, 5);
+						saveBtn.disabled = true;
+						saveBtn.textContent = '应用中…';
+						callLedSet(!!enCb.checked, s, e, ovVal).then(function(r) {
+							if (!r || !r.ok) {
+								saveBtn.disabled = false;
+								saveBtn.textContent = '保存并生效';
+								msgEl.textContent = '保存失败：' + ((r && r.error) || '时间格式错误');
+								return;
+							}
+							ui.hideModal();
+							if (window.zwToast) window.zwToast('LED 夜间熄灯策略已生效', 'ok');
+							var ledBtn = root.querySelector('[data-act="led-sched"]');
+							if (ledBtn) ledBtn.classList.toggle('is-active', ovVal === 'off' || !!enCb.checked);
+						}).catch(function() {
+							saveBtn.disabled = false;
+							saveBtn.textContent = '保存并生效';
+							msgEl.textContent = 'RPC 调用失败';
+						});
+					}
+				}, '保存并生效');
+
+				ui.showModal('LED 夜间定时熄灯', [
+					E('div', { 'class': 'zd-qmodal-form' }, [
+						E('div', { 'class': 'zd-qmodal-row' }, [
+							E('label', {}, '当前状态（共 ' + (cur.led_count || 0) + ' 颗 LED）'),
+							E('div', { 'class': 'zd-qmodal-seg' }, ovBtns)
+						]),
+						E('div', { 'class': 'zd-qmodal-switches' }, [
+							E('label', { 'class': 'cbi-checkbox' }, [ enCb, E('span', {}, '启用夜间定时自动熄灯（零常驻进程）') ])
+						]),
+						E('div', { 'class': 'zd-qmodal-time-grid' }, [
+							E('div', { 'class': 'zd-qmodal-row' }, [ E('label', {}, '熄灯时间'), startInp ]),
+							E('div', { 'class': 'zd-qmodal-row' }, [ E('label', {}, '亮灯恢复时间'), endInp ])
+						]),
+						E('p', { 'class': 'zd-qmodal-hint' }, '支持跨午夜时段（如 23:00 – 07:00）。手动“常亮/全灭”优先于定时，点“恢复定时”即交回自动控制。'),
+						msgEl
+					]),
+					E('div', { 'class': 'right' }, [
+						E('button', { 'type': 'button', 'class': 'btn', 'click': ui.hideModal }, '取消'),
+						' ',
+						saveBtn
+					])
+				]);
+			});
 		}
 
 		function renderCharts(data, derived) {
@@ -931,6 +1169,15 @@ return view.extend({
 					if (closeBtn) closeBtn.addEventListener('click', function() { probeBar.style.display = 'none'; });
 				});
 			});
+		}
+
+		var ledBtn = root.querySelector('[data-act="led-sched"]');
+		if (ledBtn) {
+			ledBtn.addEventListener('click', openLedModal);
+			callLedStatus().then(function(st) {
+				if (st && (st.is_dark || st.enabled))
+					ledBtn.classList.add('is-active');
+			}).catch(function() {});
 		}
 
 		var cpBtn = root.querySelector('[data-act="compact-topo"]');

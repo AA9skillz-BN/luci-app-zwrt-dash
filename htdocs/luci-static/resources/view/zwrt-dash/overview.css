@@ -2416,3 +2416,105 @@ html[data-density="compact"] .zd-bento-mid {
 	background: color-mix(in srgb, var(--zd-ok) 12%, transparent);
 	border-color: var(--zd-ok);
 }
+
+/* ==================== v2.5.0 Quick-Edit Inline Actions & Modals ==================== */
+.zd-rcard-factions {
+	display: inline-flex;
+	align-items: center;
+	gap: 8px;
+}
+
+.zd-qbtn-inline {
+	display: inline-flex;
+	align-items: center;
+	padding: 2px 8px;
+	border-radius: 999px;
+	border: 1px solid var(--zd-border-hi);
+	background: var(--zd-bg-sunken);
+	color: var(--zd-text-2);
+	font-family: inherit;
+	font-size: 11px;
+	font-weight: 600;
+	cursor: pointer;
+	transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+}
+
+.zd-qbtn-inline:hover {
+	border-color: var(--zd-accent);
+	color: var(--zd-accent);
+	background: color-mix(in srgb, var(--zd-accent) 10%, transparent);
+}
+
+.zd-qmodal-form {
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+	padding: 4px 0 8px;
+}
+
+.zd-qmodal-row {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+}
+
+.zd-qmodal-row > label {
+	font-size: 12.5px;
+	font-weight: 600;
+	color: var(--zw-text-secondary, #475569);
+}
+
+.zd-qmodal-time-grid {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 12px;
+}
+
+.zd-qmodal-switches {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 14px;
+	padding: 4px 0;
+}
+
+.zd-qmodal-seg {
+	display: inline-flex;
+	gap: 4px;
+	padding: 3px;
+	border-radius: 10px;
+	border: 1px solid var(--zw-divider, rgba(148, 163, 184, 0.25));
+	background: var(--zw-surface-subtle, rgba(148, 163, 184, 0.12));
+	width: fit-content;
+}
+
+.zd-qmodal-seg-btn {
+	padding: 5px 12px;
+	border: 0;
+	border-radius: 7px;
+	background: transparent;
+	color: var(--zw-text-secondary, #475569);
+	font-family: inherit;
+	font-size: 12.5px;
+	font-weight: 600;
+	cursor: pointer;
+}
+
+.zd-qmodal-seg-btn.is-active {
+	background: var(--zw-accent, #2563eb);
+	color: var(--zw-accent-contrast, #ffffff);
+}
+
+.zd-qmodal-hint {
+	margin: 0;
+	font-size: 12px;
+	color: var(--zw-text-muted, #64748b);
+	line-height: 1.5;
+}
+
+.zd-qmodal-msg {
+	font-size: 12.5px;
+	font-weight: 600;
+	color: var(--zw-danger, #dc2626);
+	min-height: 16px;
+}

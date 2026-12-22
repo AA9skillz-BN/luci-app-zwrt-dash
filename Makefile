@@ -9,7 +9,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-zwrt-dash
-PKG_VERSION:=2.4.0
+PKG_VERSION:=2.5.0
 PKG_RELEASE:=1
 
 PKG_LICENSE:=MIT
@@ -88,6 +88,14 @@ define Package/$(PKG_NAME)/install
 	$(INSTALL_DIR) $(1)/lib/upgrade/keep.d
 	$(INSTALL_DATA) ./root/lib/upgrade/keep.d/luci-app-zwrt-dash \
 		$(1)/lib/upgrade/keep.d/luci-app-zwrt-dash
+
+	$(INSTALL_DIR) $(1)/usr/bin
+	$(INSTALL_BIN) ./root/usr/bin/zwrt-ledsched \
+		$(1)/usr/bin/zwrt-ledsched
+
+	$(INSTALL_DIR) $(1)/etc/init.d
+	$(INSTALL_BIN) ./root/etc/init.d/zwrt-ledsched \
+		$(1)/etc/init.d/zwrt-ledsched
 
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
 	$(INSTALL_BIN) ./root/etc/uci-defaults/95-zwrt-dash \

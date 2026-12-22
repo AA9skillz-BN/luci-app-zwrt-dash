@@ -29,7 +29,7 @@ class ZwrtDashTests(unittest.TestCase):
     def test_package_layout_makefile_menu_acl_and_assets(self):
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         self.assertIn("PKG_NAME:=luci-app-zwrt-dash", makefile)
-        self.assertIn("PKG_VERSION:=2.4.0", makefile)
+        self.assertIn("PKG_VERSION:=2.5.0", makefile)
         # Guard against ucode regex NUL syntax error on newer ImmortalWrt ucode
         for uc_path in (ROOT / "root").rglob("*.uc"):
             uc_text = uc_path.read_text(encoding="utf-8")
@@ -54,6 +54,7 @@ class ZwrtDashTests(unittest.TestCase):
             "zwrt_dash",
             "luci-app-zwrt-dash",
             "95-zwrt-dash",
+            "zwrt-ledsched",
         ):
             self.assertIn(token, makefile)
 
@@ -76,13 +77,23 @@ class ZwrtDashTests(unittest.TestCase):
         ubus_write = acl["luci-app-zwrt-dash"]["write"]["ubus"]
         self.assertIn("summary", ubus_read["luci.zwrt_dash"])
         self.assertIn("ip_check", ubus_read["luci.zwrt_dash"])
+        self.assertIn("wifi_quick_get", ubus_read["luci.zwrt_dash"])
+        self.assertIn("led_status", ubus_read["luci.zwrt_dash"])
         self.assertIn("summary", ubus_read["luci.ap3000m_dash"])
         self.assertIn("set_alias", ubus_write["luci.zwrt_dash"])
         self.assertIn("save_prefs", ubus_write["luci.zwrt_dash"])
         self.assertIn("block_client", ubus_write["luci.zwrt_dash"])
+        self.assertIn("wifi_quick_set", ubus_write["luci.zwrt_dash"])
+        self.assertIn("led_set", ubus_write["luci.zwrt_dash"])
+        self.assertIn("uplink_action", ubus_write["luci.zwrt_dash"])
 
-        sh = subprocess.run(["sh", "-n", str(ROOT / "root/etc/uci-defaults/95-zwrt-dash")], capture_output=True, text=True)
-        self.assertEqual(sh.returncode, 0, sh.stderr)
+        for sh_rel in (
+            "root/etc/uci-defaults/95-zwrt-dash",
+            "root/usr/bin/zwrt-ledsched",
+            "root/etc/init.d/zwrt-ledsched",
+        ):
+            sh = subprocess.run(["sh", "-n", str(ROOT / sh_rel)], capture_output=True, text=True)
+            self.assertEqual(sh.returncode, 0, f"{sh_rel}: {sh.stderr}")
 
     @unittest.skipUnless(MAKE, "GNU make required")
     def test_makefile_openwrt_buildpackage_install_harness(self):
@@ -136,6 +147,8 @@ class ZwrtDashTests(unittest.TestCase):
                 "etc/config/zwrt_dash",
                 "lib/upgrade/keep.d/luci-app-zwrt-dash",
                 "etc/uci-defaults/95-zwrt-dash",
+                "usr/bin/zwrt-ledsched",
+                "etc/init.d/zwrt-ledsched",
             ]
             for rel in expected:
                 self.assertTrue((stage / rel).is_file(), f"Missing installed file: {rel}")
@@ -161,6 +174,10 @@ class ZwrtDashTests(unittest.TestCase):
             "zwrt_dash.clients",
             "zwrt.dash.snapshot.v2",
             "typeof sessionStorage",
+            "openWifiQuickModal",
+            "openLedModal",
+            "callWifiQuickSet",
+            "callLedSet",
         ):
             self.assertIn(token, js)
 
@@ -223,6 +240,50 @@ console.log('NODE_LOGIC_OK');
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         self.assertIn("NODE_LOGIC_OK", res.stdout)
 
+    def test_ledsched_cross_midnight_and_manual_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sr = Path(tmp)
+            led_dir = sr / "sys/class/leds/blue:sys"
+            led_dir.mkdir(parents=True)
+            (led_dir / "trigger").write_text("none [default-on] timer\n", encoding="utf-8")
+            (led_dir / "brightness").write_text("1\n", encoding="utf-8")
+            (led_dir / "max_brightness").write_text("1\n", encoding="utf-8")
+            (sr / "etc/config").mkdir(parents=True)
+            cfg = sr / "etc/config/zwrt_dash"
+            cfg.write_text(
+                "config ledsched 'led'\n\toption enabled '1'\n\toption start_time '23:00'\n\toption end_time '07:00'\n\toption manual_override ''\n",
+                encoding="utf-8",
+            )
+            env = dict(os.environ, ZWRT_DASH_SYSROOT=str(sr))
+            script = str(ROOT / "root/usr/bin/zwrt-ledsched")
+
+            # Inside cross-midnight window (01:30) -> LEDs turn off and snapshot saved
+            res = subprocess.run(["sh", script, "apply", "01:30"], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual((led_dir / "brightness").read_text(encoding="utf-8").strip(), "0")
+            self.assertEqual((led_dir / "trigger").read_text(encoding="utf-8").strip(), "none")
+            self.assertTrue((sr / "tmp/zwrt-ledsched-snap").is_file())
+
+            # Outside window (08:15) -> LEDs restored cleanly from snapshot
+            res2 = subprocess.run(["sh", script, "apply", "08:15"], env=env, capture_output=True, text=True)
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertEqual((led_dir / "brightness").read_text(encoding="utf-8").strip(), "1")
+            self.assertEqual((led_dir / "trigger").read_text(encoding="utf-8").strip(), "default-on")
+
+            # Manual override 'on' beats blackout window
+            cfg.write_text(
+                "config ledsched 'led'\n\toption enabled '1'\n\toption start_time '23:00'\n\toption end_time '07:00'\n\toption manual_override 'on'\n",
+                encoding="utf-8",
+            )
+            res3 = subprocess.run(["sh", script, "apply", "02:00"], env=env, capture_output=True, text=True)
+            self.assertEqual(res3.returncode, 0, res3.stderr)
+            self.assertEqual((led_dir / "brightness").read_text(encoding="utf-8").strip(), "1")
+
+            # sync-cron installs cron entry when enabled=1
+            res4 = subprocess.run(["sh", script, "sync-cron"], env=env, capture_output=True, text=True)
+            self.assertEqual(res4.returncode, 0, res4.stderr)
+            self.assertIn("zwrt-ledsched tick", (sr / "etc/crontabs/root").read_text(encoding="utf-8"))
+
     @unittest.skipUnless(UCODE, "ucode runtime required")
     def test_ucode_rpcd_multi_device_and_v2_endpoints(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -241,7 +302,8 @@ let store = {
 	},
 	wireless: {
 		radio0: { '.type': 'wifi-device', band: '2g', channel: '6', htmode: 'HE20', txpower: '20' },
-		radio1: { '.type': 'wifi-device', band: '5g', channel: '36', htmode: 'HE80', txpower: '23' }
+		radio1: { '.type': 'wifi-device', band: '5g', channel: '36', htmode: 'HE80', txpower: '23' },
+		default_radio1: { '.type': 'wifi-iface', device: 'radio1', mode: 'ap', ssid: 'ZWRT-5G', encryption: 'sae-mixed', key: 'SuperSecretKey', hidden: '0', disabled: '0' }
 	},
 	network: {
 		lan: { ipaddr: '192.168.10.1' },
@@ -424,7 +486,12 @@ let blkBad = mod['luci.zwrt_dash'].block_client.call({{ args: {{ mac: 'bad', blo
 let blkOn = mod['luci.zwrt_dash'].block_client.call({{ args: {{ mac: '00:11:32:aa:bb:cc', block: true }} }});
 let afterBlk = mod['luci.zwrt_dash'].summary.call();
 let blkOff = mod['luci.zwrt_dash'].block_client.call({{ args: {{ mac: '00:11:32:aa:bb:cc', block: false }} }});
-print(sprintf('%J\\n', {{ summary: out, bad, good, pref, probe, wolBad, wolOk, ipChk, blkBad, blkOn, afterBlk, blkOff }}));
+let wGet = mod['luci.zwrt_dash'].wifi_quick_get.call();
+let wSet = mod['luci.zwrt_dash'].wifi_quick_set.call({{ args: {{ section: 'default_radio1', ssid: 'ZWRT-5G-Pro', key: '', hidden: true, disabled: false }} }});
+let lSt = mod['luci.zwrt_dash'].led_status.call();
+let lSet = mod['luci.zwrt_dash'].led_set.call({{ args: {{ enabled: true, start_time: '23:30', end_time: '06:30', manual_override: '' }} }});
+let upAct = mod['luci.zwrt_dash'].uplink_action.call({{ args: {{ action: 'fm350_redial' }} }});
+print(sprintf('%J\\n', {{ summary: out, bad, good, pref, probe, wolBad, wolOk, ipChk, blkBad, blkOn, afterBlk, blkOff, wGet, wSet, lSt, lSet, upAct }}));
 """,
                 encoding="utf-8",
             )
@@ -439,7 +506,16 @@ print(sprintf('%J\\n', {{ summary: out, bad, good, pref, probe, wolBad, wolOk, i
             self.assertEqual(res_ap.returncode, 0, res_ap.stderr + res_ap.stdout)
             bundle = json.loads(res_ap.stdout)
             data = bundle["summary"]
-            self.assertEqual(data["version"], "2.4.0")
+            self.assertEqual(data["version"], "2.5.0")
+            self.assertTrue(bundle["wGet"]["ok"])
+            self.assertNotIn("key", bundle["wGet"]["ifaces"][0], "wifi_quick_get must NEVER return plaintext key")
+            self.assertTrue(bundle["wGet"]["ifaces"][0]["has_key"])
+            self.assertTrue(bundle["wSet"]["ok"])
+            self.assertEqual(bundle["wSet"]["ssid"], "ZWRT-5G-Pro")
+            self.assertFalse(bundle["wSet"]["key_updated"])
+            self.assertTrue(bundle["lSt"]["ok"])
+            self.assertTrue(bundle["lSet"]["ok"])
+            self.assertTrue(bundle["upAct"]["ok"])
             self.assertIn("ota", data)
             self.assertIsInstance(data["ota"], dict)
             self.assertEqual(data["conntrack"]["count"], 128)

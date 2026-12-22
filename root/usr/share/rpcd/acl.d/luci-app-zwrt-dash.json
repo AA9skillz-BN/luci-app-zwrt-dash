@@ -3,13 +3,13 @@
 		"description": "Grant telemetry read and dashboard preference write access to ZWRT Dashboard",
 		"read": {
 			"ubus": {
-				"luci.zwrt_dash": [ "summary", "net_probe", "ip_check" ],
-				"luci.ap3000m_dash": [ "summary", "net_probe", "ip_check" ]
+				"luci.zwrt_dash": [ "summary", "net_probe", "ip_check", "wifi_quick_get", "led_status" ],
+				"luci.ap3000m_dash": [ "summary", "net_probe", "ip_check", "wifi_quick_get", "led_status" ]
 			}
 		},
 		"write": {
 			"ubus": {
-				"luci.zwrt_dash": [ "set_alias", "save_prefs", "wol", "kick_client", "block_client" ]
+				"luci.zwrt_dash": [ "set_alias", "save_prefs", "wol", "kick_client", "block_client", "wifi_quick_set", "led_set", "uplink_action" ]
 			}
 		}
 	}
