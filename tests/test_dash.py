@@ -251,6 +251,78 @@ withFiles.capabilities.files = true;
 const dFiles = store.ingest(withFiles);
 const storageFiles = dFiles.health.cards.find(c => c.id === 'storage');
 assert.strictEqual(storageFiles.action.path, 'admin/system/zwrt-files');
+
+// Task 2: evaluateQualitySample & qualityHist ring buffer
+assert.strictEqual(typeof zmodel.evaluateQualitySample, 'function');
+const qOk = zmodel.evaluateQualitySample(basePayload, {{ nowMs: 1000, cpuPct: 20, upRx: 1000, upTx: 500, errDelta: 0 }});
+assert.strictEqual(qOk.level, 'ok');
+assert.ok(qOk.reason.includes('SINR 18 dB'));
+
+const pDown5g = JSON.parse(JSON.stringify(basePayload));
+pDown5g.fm350.active = false;
+assert.strictEqual(zmodel.evaluateQualitySample(pDown5g, {{ nowMs: 2000, cpuPct: 10, upRx: 0, upTx: 0, errDelta: 0 }}).level, 'down');
+
+const pDownWan = JSON.parse(JSON.stringify(basePayload));
+pDownWan.uplink.primary = 'wan';
+pDownWan.wan.up = false;
+assert.strictEqual(zmodel.evaluateQualitySample(pDownWan, {{ nowMs: 3000, cpuPct: 10, upRx: 0, upTx: 0, errDelta: 0 }}).level, 'down');
+
+// warn branches
+assert.strictEqual(zmodel.evaluateQualitySample(basePayload, {{ nowMs: 4000, cpuPct: 20, upRx: 0, upTx: 0, errDelta: 2 }}).level, 'warn');
+const pWarnSinr = JSON.parse(JSON.stringify(basePayload));
+pWarnSinr.fm350.sinr = 8;
+assert.strictEqual(zmodel.evaluateQualitySample(pWarnSinr, {{ nowMs: 4100, cpuPct: 20, upRx: 0, upTx: 0, errDelta: 0 }}).level, 'warn');
+const pWarnRsrp = JSON.parse(JSON.stringify(basePayload));
+pWarnRsrp.fm350.rsrp = -105;
+assert.strictEqual(zmodel.evaluateQualitySample(pWarnRsrp, {{ nowMs: 4200, cpuPct: 20, upRx: 0, upTx: 0, errDelta: 0 }}).level, 'warn');
+assert.strictEqual(zmodel.evaluateQualitySample(basePayload, {{ nowMs: 4300, cpuPct: 78, upRx: 0, upTx: 0, errDelta: 0 }}).level, 'warn');
+const pWarnCt = JSON.parse(JSON.stringify(basePayload));
+pWarnCt.conntrack = {{ count: 800, max: 1000 }};
+assert.strictEqual(zmodel.evaluateQualitySample(pWarnCt, {{ nowMs: 4400, cpuPct: 20, upRx: 0, upTx: 0, errDelta: 0 }}).level, 'warn');
+
+// bad branches
+assert.strictEqual(zmodel.evaluateQualitySample(basePayload, {{ nowMs: 5000, cpuPct: 20, upRx: 0, upTx: 0, errDelta: 5 }}).level, 'bad');
+const pBadSinr = JSON.parse(JSON.stringify(basePayload));
+pBadSinr.fm350.sinr = 2;
+assert.strictEqual(zmodel.evaluateQualitySample(pBadSinr, {{ nowMs: 5100, cpuPct: 20, upRx: 0, upTx: 0, errDelta: 0 }}).level, 'bad');
+const pBadRsrp = JSON.parse(JSON.stringify(basePayload));
+pBadRsrp.fm350.rsrp = -115;
+assert.strictEqual(zmodel.evaluateQualitySample(pBadRsrp, {{ nowMs: 5200, cpuPct: 20, upRx: 0, upTx: 0, errDelta: 0 }}).level, 'bad');
+assert.strictEqual(zmodel.evaluateQualitySample(basePayload, {{ nowMs: 5300, cpuPct: 95, upRx: 0, upTx: 0, errDelta: 0 }}).level, 'bad');
+const pBadCt = JSON.parse(JSON.stringify(basePayload));
+pBadCt.conntrack = {{ count: 910, max: 1000 }};
+assert.strictEqual(zmodel.evaluateQualitySample(pBadCt, {{ nowMs: 5400, cpuPct: 20, upRx: 0, upTx: 0, errDelta: 0 }}).level, 'bad');
+
+// Review Focus #2: uplink failover & counter reset underflow protection
+const qStore = zmodel.createStore();
+const s1 = JSON.parse(JSON.stringify(basePayload));
+s1.uplink.iface = 'eth2'; s1.uplink.rx_errors = 100; s1.uplink.tx_errors = 0;
+const r1 = qStore.ingest(s1);
+assert.strictEqual(r1.qualityHist.length, 1);
+assert.strictEqual(r1.qualityHist[0].errDelta, 0);
+
+const s2 = JSON.parse(JSON.stringify(s1));
+s2.uplink.rx_errors = 10; // counter reset downward
+const r2 = qStore.ingest(s2);
+assert.strictEqual(r2.qualityHist[1].errDelta, 0);
+assert.strictEqual(r2.qualityHist[1].level, 'ok');
+
+const s3 = JSON.parse(JSON.stringify(s1));
+s3.uplink.primary = 'wan'; s3.uplink.iface = 'eth1'; s3.wan.up = true; s3.uplink.rx_errors = 50;
+const r3 = qStore.ingest(s3);
+assert.strictEqual(r3.qualityHist[2].errDelta, 0);
+assert.strictEqual(r3.qualityHist[2].level, 'ok');
+
+const s4 = JSON.parse(JSON.stringify(s3));
+s4.uplink.rx_errors = 56;
+const r4 = qStore.ingest(s4);
+assert.strictEqual(r4.qualityHist[3].errDelta, 6);
+assert.strictEqual(r4.qualityHist[3].level, 'bad');
+
+for (let n = 0; n < 120; n++) qStore.ingest(s3);
+const rCap = qStore.ingest(s3);
+assert.strictEqual(rCap.qualityHist.length, zmodel.MAX_SAMPLES);
+assert.strictEqual(rCap.qualityHist.length, rCap.tsHist.length);
 console.log('NODE_LOGIC_OK');
 """
         res = subprocess.run([NODE, "-e", script], capture_output=True, text=True)

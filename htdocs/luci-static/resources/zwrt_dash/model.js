@@ -103,6 +103,77 @@ function scoreClient(client, radios) {
 	return { score: score, tier: tier, label: label, reason: reason, notes: notes };
 }
 
+function evaluateQualitySample(data, ctx) {
+	var d = data || {};
+	var c = ctx || {};
+	var wn = d.wan || {};
+	var up = d.uplink || wn;
+	var fm = d.fm350 || {};
+	var ct = d.conntrack || {};
+	var primary = up.primary || 'wan';
+	var upOnline = (primary === 'fm350') ? !!fm.active : !!wn.up;
+	var errDelta = Math.max(0, Number(c.errDelta || 0));
+	var cpuPct = clamp(Math.round(Number(c.cpuPct || 0)), 0, 100);
+	var sinr = (primary === 'fm350' && fm.sinr != null && isFinite(Number(fm.sinr))) ? Number(fm.sinr) : null;
+	var rsrp = (primary === 'fm350' && fm.rsrp != null && isFinite(Number(fm.rsrp))) ? Number(fm.rsrp) : null;
+	var ctMax = Number(ct.max || 0);
+	var conntrackPct = ctMax > 0 ? clamp(Math.round((Number(ct.count || 0) / ctMax) * 100), 0, 100) : 0;
+
+	var level = 'ok';
+	var reason = (primary === 'fm350' && sinr != null)
+		? ('5G 链路稳定 · SINR ' + sinr + ' dB')
+		: '主上行链路稳定';
+
+	if (!upOnline) {
+		level = 'down';
+		reason = '主上行链路已断开';
+	} else if (errDelta >= 5) {
+		level = 'bad';
+		reason = '上行错包突发 (+' + errDelta + ')';
+	} else if (sinr != null && sinr < 3) {
+		level = 'bad';
+		reason = '5G 信噪比极低 (SINR ' + sinr + ' dB)';
+	} else if (rsrp != null && rsrp < -112) {
+		level = 'bad';
+		reason = '5G 信号极弱 (RSRP ' + rsrp + ' dBm)';
+	} else if (cpuPct >= 92) {
+		level = 'bad';
+		reason = '处理器满载 (' + cpuPct + '%)';
+	} else if (conntrackPct >= 90) {
+		level = 'bad';
+		reason = '连接追踪表临近上限 (' + conntrackPct + '%)';
+	} else if (errDelta > 0) {
+		level = 'warn';
+		reason = '上行存在少量错包 (+' + errDelta + ')';
+	} else if (sinr != null && sinr < 10) {
+		level = 'warn';
+		reason = '5G 信噪比偏低 (SINR ' + sinr + ' dB)';
+	} else if (rsrp != null && rsrp < -100) {
+		level = 'warn';
+		reason = '5G 信号偏弱 (RSRP ' + rsrp + ' dBm)';
+	} else if (cpuPct >= 75) {
+		level = 'warn';
+		reason = '处理器负载偏高 (' + cpuPct + '%)';
+	} else if (conntrackPct >= 75) {
+		level = 'warn';
+		reason = '连接数占比较高 (' + conntrackPct + '%)';
+	}
+
+	return {
+		ts: Number(c.nowMs || Date.now()),
+		level: level,
+		reason: reason,
+		primary: primary,
+		rx: Number(c.upRx || 0),
+		tx: Number(c.upTx || 0),
+		errDelta: errDelta,
+		sinr: sinr,
+		rsrp: rsrp,
+		cpuPct: cpuPct,
+		conntrackPct: conntrackPct
+	};
+}
+
 function createStore() {
 	var state = {
 		lastTsMs: 0,
@@ -111,6 +182,8 @@ function createStore() {
 		cpuHist: [],
 		tsHist: [],
 		uplinkPrev: null,
+		uplinkErrPrev: null,
+		qualityHist: [],
 		uplinkRate: { rx: 0, tx: 0 },
 		uplinkHist: { rx: [], tx: [], peakRx: 0, peakTx: 0 },
 		fmPrev: null,
@@ -156,6 +229,19 @@ function createStore() {
 		pushRing(state.uplinkHist.tx, upTx);
 		state.uplinkHist.peakRx = Math.max.apply(null, state.uplinkHist.rx.length ? state.uplinkHist.rx : [ 0 ]);
 		state.uplinkHist.peakTx = Math.max.apply(null, state.uplinkHist.tx.length ? state.uplinkHist.tx : [ 0 ]);
+
+		var curErr = Number(up.rx_errors || 0) + Number(up.tx_errors || 0);
+		var errDelta = (state.uplinkErrPrev && state.uplinkErrPrev.iface === up.iface && curErr >= state.uplinkErrPrev.total)
+			? (curErr - state.uplinkErrPrev.total)
+			: 0;
+		state.uplinkErrPrev = { iface: up.iface, total: curErr };
+		pushRing(state.qualityHist, evaluateQualitySample(data, {
+			nowMs: nowMs,
+			cpuPct: state.cpuPct,
+			upRx: upRx,
+			upTx: upTx,
+			errDelta: errDelta
+		}));
 
 		var fm = data.fm350 || {};
 		state.fmRate = {
@@ -268,6 +354,7 @@ function createStore() {
 			cpuPct: state.cpuPct,
 			cpuHist: state.cpuHist,
 			tsHist: state.tsHist,
+			qualityHist: state.qualityHist,
 			uplinkRate: state.uplinkRate,
 			uplinkHist: state.uplinkHist,
 			fmRate: state.fmRate,
@@ -467,6 +554,7 @@ return baseclass.extend({
 	MAX_SAMPLES: MAX_SAMPLES,
 	createStore: createStore,
 	scoreClient: scoreClient,
+	evaluateQualitySample: evaluateQualitySample,
 	evaluateHealth: evaluateHealth,
 	computeRadioInsight: computeRadioInsight
 });
