@@ -751,7 +751,7 @@ export function cursor() {
                     "proc/net/route": "Iface\tDestination\tGateway\n" + (ports[-1] if has_modem else ports[0]) + "\t00000000\t0100A8C0\n",
                     "proc/sys/net/ipv4/tcp_congestion_control": "bbr\n",
                     "tmp/dhcp.leases": "1799999999 aa:bb:cc:dd:ee:01 192.168.10.50 MacBook *\n1799999999 00:11:32:aa:bb:cc 192.168.10.60 Synology-NAS *\n",
-                    "proc/net/arp": "IP address HW type Flags HW address Mask Device\n192.168.10.50 0x1 0x2 aa:bb:cc:dd:ee:01 * br-lan\n192.168.10.60 0x1 0x2 00:11:32:aa:bb:cc * br-lan\n192.168.10.99 0x1 0x2 11:22:33:44:55:66 * br-lan\n10.0.0.1 0x1 0x2 de:ad:be:ef:00:01 * eth1\n100.64.0.1 0x1 0x2 de:ad:be:ef:00:02 * eth2\n",
+                    "proc/net/arp": "IP address HW type Flags HW address Mask Device\n192.168.10.50 0x1 0x2 aa:bb:cc:dd:ee:01 * br-lan\n192.168.10.60 0x1 0x2 00:11:32:aa:bb:cc * br-lan\n192.168.10.99 0x1 0x2 12:22:33:44:55:66 * br-lan\n10.0.0.1 0x1 0x2 de:ad:be:ef:00:01 * eth1\n100.64.0.1 0x1 0x2 de:ad:be:ef:00:02 * eth2\n",
                     "tmp/zwrt-dash-mock/ip6_neigh.txt": "fd00::50 dev br-lan lladdr aa:bb:cc:dd:ee:01 REACHABLE\nfe80::1 dev br-lan lladdr aa:bb:cc:dd:ee:01 STALE\n",
                     "tmp/zwrt-dash-mock/wan6_status.json": json.dumps({
                         "up": True,
@@ -978,9 +978,9 @@ print(sprintf('%J\\n', {{ summary: out, bad, good, pref, probe, wolBad, wolOk, i
             # aa:bb:cc:dd:ee:01 has 3 IPv4 conntrack flows + 1 IPv6 (fd00::50) flow = 4!
             self.assertEqual(by_mac["aa:bb:cc:dd:ee:01"]["conns"], 4)
             self.assertIn("fd00::50", by_mac["aa:bb:cc:dd:ee:01"]["ipv6"])
-            # Static ARP-only host 192.168.10.99 must be included; upstream WAN (eth1) & FM350 (eth2) ARP entries must be excluded
-            self.assertIn("11:22:33:44:55:66", by_mac)
-            self.assertEqual(by_mac["11:22:33:44:55:66"]["ip"], "192.168.10.99")
+            # Static ARP-only unicast host 192.168.10.99 must be included; upstream WAN (eth1) & FM350 (eth2) ARP entries must be excluded
+            self.assertIn("12:22:33:44:55:66", by_mac)
+            self.assertEqual(by_mac["12:22:33:44:55:66"]["ip"], "192.168.10.99")
             self.assertNotIn("de:ad:be:ef:00:01", by_mac, "WAN gateway on eth1 must not appear as LAN client")
             self.assertNotIn("de:ad:be:ef:00:02", by_mac, "FM350 gateway on eth2 must not appear as LAN client")
             self.assertEqual(by_mac["00:11:32:aa:bb:cc"]["conns"], 3)
