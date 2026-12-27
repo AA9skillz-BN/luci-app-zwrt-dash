@@ -262,6 +262,9 @@ class ZwrtDashTests(unittest.TestCase):
         self.assertIn("/tmp/zwrt-fan/state.json", uc)
         self.assertIn("临时覆写", uc)
         self.assertIn("conntrack -D", uc)
+        self.assertIn("conntrack -D -f ipv6 -s", uc, "Imp #10: block_client must flush IPv6 conntrack flows too")
+        self.assertIn("fts > 0", uc, "Imp #11: state.json must require valid ts > 0")
+        self.assertNotIn("index(dev, 'eth') < 0", uc, "Imp #13: ARP-only wired fallback must not admit WAN/FM350 eth* devices")
         self.assertIn("protocols", uc)
         self.assertIn("sampled", uc)
         self.assertIn("length(line) > 0", uc, "ucode fp.read('line') returns empty string '' on EOF")
@@ -655,6 +658,16 @@ console.log('BATCH1_CHARTS_OK');
             self.assertTrue(led_log.is_file(), "apply_restore must invoke /etc/init.d/led restart")
             self.assertIn("restart", led_log.read_text(encoding="utf-8"))
 
+            # Final-review Imp #12: manual_override='on' when already lit must NOT spam /etc/init.d/led restart on every tick
+            led_log.write_text("", encoding="utf-8")
+            cfg.write_text(
+                "config ledsched 'led'\n\toption enabled '1'\n\toption start_time '23:00'\n\toption end_time '07:00'\n\toption manual_override 'on'\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["sh", script, "apply", "02:00"], env=env, check=True)
+            subprocess.run(["sh", script, "apply", "02:01"], env=env, check=True)
+            self.assertEqual(led_log.read_text(encoding="utf-8").strip(), "", "already-lit manual_override='on' must not spam /etc/init.d/led restart")
+
     @unittest.skipUnless(UCODE, "ucode runtime required")
     def test_ucode_rpcd_multi_device_and_v2_endpoints(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -738,7 +751,7 @@ export function cursor() {
                     "proc/net/route": "Iface\tDestination\tGateway\n" + (ports[-1] if has_modem else ports[0]) + "\t00000000\t0100A8C0\n",
                     "proc/sys/net/ipv4/tcp_congestion_control": "bbr\n",
                     "tmp/dhcp.leases": "1799999999 aa:bb:cc:dd:ee:01 192.168.10.50 MacBook *\n1799999999 00:11:32:aa:bb:cc 192.168.10.60 Synology-NAS *\n",
-                    "proc/net/arp": "IP address HW type Flags HW address Mask Device\n192.168.10.50 0x1 0x2 aa:bb:cc:dd:ee:01 * br-lan\n192.168.10.60 0x1 0x2 00:11:32:aa:bb:cc * br-lan\n192.168.10.99 0x1 0x2 11:22:33:44:55:66 * br-lan\n",
+                    "proc/net/arp": "IP address HW type Flags HW address Mask Device\n192.168.10.50 0x1 0x2 aa:bb:cc:dd:ee:01 * br-lan\n192.168.10.60 0x1 0x2 00:11:32:aa:bb:cc * br-lan\n192.168.10.99 0x1 0x2 11:22:33:44:55:66 * br-lan\n10.0.0.1 0x1 0x2 de:ad:be:ef:00:01 * eth1\n100.64.0.1 0x1 0x2 de:ad:be:ef:00:02 * eth2\n",
                     "tmp/zwrt-dash-mock/ip6_neigh.txt": "fd00::50 dev br-lan lladdr aa:bb:cc:dd:ee:01 REACHABLE\nfe80::1 dev br-lan lladdr aa:bb:cc:dd:ee:01 STALE\n",
                     "tmp/zwrt-dash-mock/wan6_status.json": json.dumps({
                         "up": True,
@@ -965,9 +978,11 @@ print(sprintf('%J\\n', {{ summary: out, bad, good, pref, probe, wolBad, wolOk, i
             # aa:bb:cc:dd:ee:01 has 3 IPv4 conntrack flows + 1 IPv6 (fd00::50) flow = 4!
             self.assertEqual(by_mac["aa:bb:cc:dd:ee:01"]["conns"], 4)
             self.assertIn("fd00::50", by_mac["aa:bb:cc:dd:ee:01"]["ipv6"])
-            # Static ARP-only host 192.168.10.99 must be included!
+            # Static ARP-only host 192.168.10.99 must be included; upstream WAN (eth1) & FM350 (eth2) ARP entries must be excluded
             self.assertIn("11:22:33:44:55:66", by_mac)
             self.assertEqual(by_mac["11:22:33:44:55:66"]["ip"], "192.168.10.99")
+            self.assertNotIn("de:ad:be:ef:00:01", by_mac, "WAN gateway on eth1 must not appear as LAN client")
+            self.assertNotIn("de:ad:be:ef:00:02", by_mac, "FM350 gateway on eth2 must not appear as LAN client")
             self.assertEqual(by_mac["00:11:32:aa:bb:cc"]["conns"], 3)
             self.assertFalse(by_mac["00:11:32:aa:bb:cc"]["blocked"])
             self.assertTrue(bundle["ipChk"]["ok"])

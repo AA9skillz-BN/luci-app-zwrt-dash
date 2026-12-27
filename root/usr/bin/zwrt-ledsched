@@ -181,7 +181,7 @@ do_apply() {
 			return 0
 		fi
 		apply_dark
-	elif [ "$cur" = "dark" ] || [ -f "$SNAP_FILE" ] || [ "$ov" = "on" ]; then
+	elif [ "$cur" = "dark" ] || [ -f "$SNAP_FILE" ] || { [ "$ov" = "on" ] && [ "$cur" != "lit" ]; }; then
 		apply_restore
 	fi
 }

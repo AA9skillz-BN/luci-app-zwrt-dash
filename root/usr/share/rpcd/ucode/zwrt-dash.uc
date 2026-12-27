@@ -339,8 +339,9 @@ function readThermalAndFan() {
 		let fst = null;
 		try { fst = json(fstate_raw); } catch (e) {}
 		if (type(fst) == 'object' && (fst.actual_duty != null || fst.target_duty != null || fst.mode_effective)) {
-			let age = fst.ts ? (time() - parseIntSafe(fst.ts, 0)) : 0;
-			if (SYSROOT || age <= 60) {
+			let fts = parseIntSafe(fst.ts, 0);
+			let age = time() - fts;
+			if (fts > 0 && (SYSROOT || (age >= -300 && age <= 60))) {
 				has_fan = true;
 				fan_state_read = true;
 				if (fst.actual_duty != null)
@@ -1421,7 +1422,7 @@ function readDashConfig(u) {
 	return { aliases, prefs };
 }
 
-function buildUnifiedClients(wifiData, fdbData, netData, aliases, ip6ByMac) {
+function buildUnifiedClients(wifiData, fdbData, netData, aliases, ip6ByMac, excludeDevs, lanDevs) {
 	let byMac = {};
 	let list = [];
 	let v6Map = ip6ByMac || {};
@@ -1578,7 +1579,9 @@ function buildUnifiedClients(wifiData, fdbData, netData, aliases, ip6ByMac) {
 		push(list, entry);
 	}
 
-	// 4. Static-IP wired hosts visible in ARP table (not in iw, FDB, or DHCP)
+	// 4. Static-IP wired hosts visible in ARP table (not in iw, FDB, or DHCP; strictly exclude WAN/FM350)
+	let exDevs = excludeDevs || {};
+	let okLanDevs = lanDevs || {};
 	for (let mac in keys(netData.arp)) {
 		if (byMac[mac] || isMulticastMac(mac))
 			continue;
@@ -1586,7 +1589,9 @@ function buildUnifiedClients(wifiData, fdbData, netData, aliases, ip6ByMac) {
 		if (!a || !a.ip)
 			continue;
 		let dev = a.dev || '';
-		if (dev != '' && dev != 'br-lan' && index(dev, 'lan') < 0 && index(dev, 'eth') < 0)
+		if (dev != '' && exDevs[dev])
+			continue;
+		if (dev != '' && dev != 'br-lan' && index(dev, 'lan') < 0 && !okLanDevs[dev])
 			continue;
 		let al = aliases[mac];
 		let entry = {
@@ -1823,7 +1828,15 @@ const methods = {
 			let ip6ByMac = parseIp6Neighbors(wifiData.ip6_neigh_raw);
 			let netData = readDhcpAndArp();
 			let dashCfg = readDashConfig(u);
-			let unified = buildUnifiedClients(wifiData, fdbData, netData, dashCfg.aliases, ip6ByMac);
+			let exDevs = {};
+			if (wan.iface) exDevs[wan.iface] = true;
+			if (fm_dev) exDevs[fm_dev] = true;
+			let lanDevs = {};
+			for (let p in ports) {
+				if (p.role == 'lan' && p.dev)
+					lanDevs[p.dev] = true;
+			}
+			let unified = buildUnifiedClients(wifiData, fdbData, netData, dashCfg.aliases, ip6ByMac, exDevs, lanDevs);
 			let ct = readConntrackStats();
 			let blockedMap = readBlockedMacs(u);
 
@@ -2283,6 +2296,11 @@ const methods = {
 					let extra = '';
 					if (cIp && match(cIp, /^[0-9.]+$/))
 						extra += `; command -v conntrack >/dev/null 2>&1 && conntrack -D -s ${shellSq(cIp)} >/dev/null 2>&1 || true`;
+					let ip6Map = parseIp6Neighbors(runCmd('ip -6 neigh show 2>/dev/null'));
+					for (let v6 in (ip6Map[mac] || [])) {
+						if (v6 && match(v6, /^[0-9a-fA-F:]+$/))
+							extra += `; command -v conntrack >/dev/null 2>&1 && conntrack -D -f ipv6 -s ${shellSq(v6)} >/dev/null 2>&1 || true`;
+					}
 					extra += '; command -v nft >/dev/null 2>&1 && nft flush flowtable inet fw4 ft >/dev/null 2>&1 || true';
 					runCmd('(' + flushCmd + extra + ') </dev/null >/dev/null 2>&1 &');
 				} else {
