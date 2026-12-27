@@ -506,6 +506,12 @@ function evaluateHealth(data, derived) {
 		kind: 'storage'
 	});
 
+	// 7. System Fix critical alerts (Wave 2 cohesion)
+	var fix = data.fix || {};
+	var fxCrit = Number(fix.critical_count || 0);
+	if (fxCrit > 0)
+		attention.push({ kind: 'bad', text: fxCrit + ' 个高危系统补丁待修复', href: 'admin/system/zwrt-fix' });
+
 	var tone = 'ok';
 	for (var a = 0; a < attention.length; a++) {
 		if (attention[a].kind === 'bad') { tone = 'bad'; break; }

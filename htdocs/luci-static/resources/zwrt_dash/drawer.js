@@ -131,8 +131,11 @@ function createDrawer(hostEl, callbacks) {
 			'<button type="button" class="zd-dact-btn" data-dact="toggle-rename">✎ 备注与图标</button>' +
 			'<button type="button" class="zd-dact-btn" data-dact="wol" title="向该设备发送 Wake-on-LAN 唤醒魔术包">⚡ 唤醒 (WoL)</button>' +
 			'<button type="button" class="zd-dact-btn ' + (c.blocked ? 'is-ok' : 'is-danger') + '" data-dact="block-toggle" data-blocked="' + (c.blocked ? '1' : '0') + '" title="' + (c.blocked ? '解除该设备的 MAC 联网拦截规则' : '通过防火墙规则暂停该设备访问公网（有线与无线均生效）') + '">' + (c.blocked ? '▶ 恢复上网' : '⏸ 暂停上网') + '</button>' +
-			((c.type === 'wifi' && c.iface)
-				? '<button type="button" class="zd-dact-btn is-danger" data-dact="kick" data-kick-iface="' + zfmt.escHtml(c.iface) + '" title="强制断开该无线终端 30 秒（hostapd deauth）">✕ 踢下线</button>'
+			((c.type === 'wifi' && c.ifname)
+				? '<button type="button" class="zd-dact-btn is-danger" data-dact="kick" data-kick-iface="' + zfmt.escHtml(c.ifname) + '" title="强制断开该无线终端 30 秒（hostapd deauth）">✕ 踢下线</button>'
+				: '') +
+			((data.capabilities && data.capabilities.behav)
+				? '<a class="zd-dact-link" href="' + L.url('admin/network/zwrt-behav') + '">终端管控限速 ›</a>'
 				: '') +
 			(c.type === 'wifi'
 				? '<a class="zd-dact-link" href="' + L.url('admin/network/wireless') + '">无线设置 ›</a>'
@@ -223,6 +226,8 @@ function createDrawer(hostEl, callbacks) {
 		// Connection section
 		html += '<div class="zd-dsec-title">连接信息</div><div class="zd-dsec">';
 		html += specRow('IPv4 地址', c.ip || '--');
+		if (c.ipv6 && c.ipv6.length)
+			html += specRow('IPv6 地址', c.ipv6.join(', '));
 		html += specRow('活跃连接数 (Conntrack)', (c.conns || 0) + ' 条', (c.conns || 0) >= 300 ? 'warn' : '');
 		html += specRow('上网状态', c.blocked ? '已暂停上网 (fw4 MAC 拦截)' : '正常放行', c.blocked ? 'bad' : 'ok');
 		if (c.type === 'wifi') {
@@ -315,7 +320,7 @@ function createDrawer(hostEl, callbacks) {
 		var unit = state.opts.unit || 'bits';
 		var html = headerHtml('5G NR 蜂窝上行', (fm.operator || 'FM350-GL') + ' · ' + (fm.iface || 'eth2'), 'router');
 		html += '<div class="zd-drawer-body">';
-		html += '<div class="zd-dact-bar"><a class="zd-dact-link" href="' + L.url('admin/network/fm350') + '">前往 5G 模组设置 ›</a></div>';
+		html += '<div class="zd-dact-bar"><a class="zd-dact-link" href="' + L.url('admin/modem/fm350/overview') + '">前往 5G 模组设置 ›</a></div>';
 
 		html += '<div class="zd-dsec-title">实时蜂窝射频</div><div class="zd-dsec">';
 		html += specRow('拨号状态', fm.active ? '在线已激活' : (fm.available ? '未激活' : '未就绪'), fm.active ? 'ok' : 'warn');
@@ -340,6 +345,7 @@ function createDrawer(hostEl, callbacks) {
 
 	function renderUplinkWan(data, derived) {
 		var wn = data.wan || {};
+		var wn6 = data.wan6 || {};
 		var unit = state.opts.unit || 'bits';
 		var html = headerHtml('WAN 有线上行', (wn.iface || 'wan').toUpperCase() + (wn.proto ? ' · ' + wn.proto.toUpperCase() : ''), 'router');
 		html += '<div class="zd-drawer-body">';
@@ -351,6 +357,12 @@ function createDrawer(hostEl, callbacks) {
 		html += specRow('IPv4 地址', wn.ipv4 || '--');
 		html += specRow('默认网关', wn.gateway || '--');
 		html += specRow('上游 DNS', (wn.dns && wn.dns.length) ? wn.dns.join(', ') : '--');
+		if (wn6.up || wn6.ip6 || wn6.prefix) {
+			html += specRow('IPv6 状态', wn6.up ? ('已连通' + (wn6.proto ? ' · ' + wn6.proto.toUpperCase() : '')) : '未连接', wn6.up ? 'ok' : 'muted');
+			if (wn6.ip6) html += specRow('IPv6 地址', wn6.ip6);
+			if (wn6.prefix) html += specRow('IPv6 前缀 (PD)', wn6.prefix);
+			if (wn6.dns6 && wn6.dns6.length) html += specRow('IPv6 DNS', wn6.dns6.join(', '));
+		}
 		html += specRow('实时速率', '↓ ' + zfmt.fmtRate(derived.wanRate.rx, unit) + ' · ↑ ' + zfmt.fmtRate(derived.wanRate.tx, unit));
 		html += specRow('累计流量', '↓ ' + zfmt.fmtBytes(wn.rx_bytes) + ' · ↑ ' + zfmt.fmtBytes(wn.tx_bytes));
 		html += specRow('收发错包', (wn.rx_errors || 0) + ' / ' + (wn.tx_errors || 0), ((wn.rx_errors || 0) + (wn.tx_errors || 0)) > 0 ? 'warn' : 'ok');

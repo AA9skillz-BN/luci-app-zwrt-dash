@@ -733,7 +733,6 @@ html.dark .zd-node-twin {
 	font-size: 9.5px;
 	font-weight: 600;
 	color: #e2e8f0;
-	backdrop-filter: blur(6px);
 }
 
 .zd-cnc-led-chip i {
@@ -1044,7 +1043,6 @@ html.dark .zd-node-twin {
 	box-shadow: 0 12px 32px -12px rgba(0, 0, 0, 0.5);
 	pointer-events: none;
 	font-size: 11.5px;
-	backdrop-filter: blur(10px);
 }
 
 .zd-tip-ts {
@@ -1792,7 +1790,6 @@ html.dark .zd-node-twin {
 	inset: 0;
 	z-index: 1190;
 	background: rgba(2, 6, 23, 0.45);
-	backdrop-filter: blur(3px);
 	opacity: 0;
 	pointer-events: none;
 	transition: opacity 0.22s ease;
@@ -1818,7 +1815,6 @@ html.dark .zd-node-twin {
 	display: flex;
 	flex-direction: column;
 	color: var(--zd-text);
-	backdrop-filter: blur(18px);
 }
 
 .zd-drawer.is-open {

@@ -52,9 +52,32 @@ function readNum(path) {
 	if (raw == null)
 		return null;
 	let t = trim(raw);
-	if (!length(t) || !match(t, /^-?\d+$/))
+	if (!length(t) || !match(t, /^-?[0-9]+$/))
 		return null;
 	return int(t);
+}
+
+function parseIntSafe(v, def) {
+	if (type(v) == 'int')
+		return v;
+	let s = trimStr('' + (v ?? ''));
+	if (!length(s) || !match(s, /^-?[0-9]+$/))
+		return def;
+	return int(s);
+}
+
+function parseFloatSafe(v) {
+	if (type(v) == 'int' || type(v) == 'double')
+		return (v == v) ? (v + 0.0) : null;
+	let s = trimStr('' + (v ?? ''));
+	if (!length(s) || !match(s, /^-?[0-9]+(\.[0-9]+)?$/))
+		return null;
+	let n = +s;
+	return (n == n) ? n : null;
+}
+
+function shellSq(s) {
+	return "'" + replace('' + (s ?? ''), /'/g, "'\\''") + "'";
 }
 
 function runCmd(cmd) {
@@ -90,7 +113,10 @@ function ubusCall(obj, method, params) {
 			}
 		} catch (e) {}
 	}
-	let raw = runCmd(`ubus call ${obj} ${method} 2>/dev/null`);
+	let argStr = '';
+	if (type(params) == 'object' && length(keys(params)) > 0)
+		argStr = ' ' + shellSq(sprintf('%J', params));
+	let raw = runCmd(`ubus call ${shellSq(obj)} ${shellSq(method)}${argStr} 2>/dev/null`);
 	if (raw) {
 		try {
 			return json(raw);
@@ -232,29 +258,39 @@ function readThermalAndFan() {
 	let nvme_c = null;
 
 	let tzs = lsdir(sp('/sys/class/thermal')) || [];
+	let fallback_tz_c = null;
 	for (let tz in tzs) {
-		if (!match(tz, /^thermal_zone\d+$/))
+		if (!match(tz, /^thermal_zone[0-9]+$/))
 			continue;
 		let t = readNum(`/sys/class/thermal/${tz}/temp`);
 		if (t == null || t <= 0)
 			continue;
 		let deg = t > 1000 ? (t / 1000.0) : (t * 1.0);
 		let ztype = lc(trimStr(readfile(sp(`/sys/class/thermal/${tz}/type`))));
-		if (cpu_c == null || index(ztype, 'cpu') >= 0 || index(ztype, 'x86_pkg') >= 0 || index(ztype, 'soc') >= 0)
-			cpu_c = deg;
+		if (index(ztype, 'cpu') >= 0 || index(ztype, 'x86_pkg') >= 0 || index(ztype, 'soc') >= 0) {
+			if (cpu_c == null || deg > cpu_c)
+				cpu_c = deg;
+		} else if (fallback_tz_c == null) {
+			fallback_tz_c = deg;
+		}
 	}
 
 	let hwmons = lsdir(sp('/sys/class/hwmon')) || [];
 	let fan_rpm = null;
 	for (let hw in hwmons) {
-		if (!match(hw, /^hwmon\d+$/))
+		if (!match(hw, /^hwmon[0-9]+$/))
 			continue;
 		let base = `/sys/class/hwmon/${hw}`;
 		let name = lc(trimStr(readfile(sp(`${base}/name`))));
 		if (!name)
 			continue;
-		let t = readNum(`${base}/temp1_input`);
-		if (t != null && t > 0) {
+		let hwEntries = lsdir(sp(base)) || [];
+		for (let ent in hwEntries) {
+			if (!match(ent, /^temp[0-9]+_input$/))
+				continue;
+			let t = readNum(`${base}/${ent}`);
+			if (t == null || t <= 0)
+				continue;
 			let deg = t / 1000.0;
 			if (index(name, 'mt79') >= 0 || index(name, 'ath1') >= 0 || index(name, 'iwlwifi') >= 0) {
 				if (wifi_c == null || deg > wifi_c)
@@ -265,8 +301,9 @@ function readThermalAndFan() {
 			} else if (index(name, 'nvme') >= 0) {
 				if (nvme_c == null || deg > nvme_c)
 					nvme_c = deg;
-			} else if (cpu_c == null && (index(name, 'cpu') >= 0 || index(name, 'coretemp') >= 0 || index(name, 'k10temp') >= 0 || index(name, 'soc') >= 0 || index(name, 'acpitz') >= 0)) {
-				cpu_c = deg;
+			} else if (index(name, 'cpu') >= 0 || index(name, 'coretemp') >= 0 || index(name, 'k10temp') >= 0 || index(name, 'soc') >= 0 || index(name, 'acpitz') >= 0) {
+				if (cpu_c == null || deg > cpu_c)
+					cpu_c = deg;
 			}
 		}
 		if (fan_rpm == null) {
@@ -274,6 +311,17 @@ function readThermalAndFan() {
 			if (r != null && r >= 0)
 				fan_rpm = r;
 		}
+	}
+	if (cpu_c == null && fallback_tz_c != null)
+		cpu_c = fallback_tz_c;
+
+	function mapFanModeCn(m) {
+		if (m == 'auto') return '智能';
+		if (m == 'manual') return '手动';
+		if (m == 'override') return '临时覆写';
+		if (m == 'crit_guard') return '高温守护';
+		if (m == 'selftest') return '自检';
+		return '兜底';
 	}
 
 	let has_zwrt_fan = access(sp('/usr/bin/zwrt-fanctl'), 'x') != null;
@@ -284,7 +332,31 @@ function readThermalAndFan() {
 	let fan_mode_cn = '智能';
 	let fan_daemon = false;
 
-	if (!SYSROOT && has_zwrt_fan) {
+	// Prefer zero-fork read of /tmp/zwrt-fan/state.json written by zwrt-fand
+	let fan_state_read = false;
+	let fstate_raw = readfile(sp('/tmp/zwrt-fan/state.json'));
+	if (fstate_raw) {
+		let fst = null;
+		try { fst = json(fstate_raw); } catch (e) {}
+		if (type(fst) == 'object' && (fst.actual_duty != null || fst.target_duty != null || fst.mode_effective)) {
+			let age = fst.ts ? (time() - parseIntSafe(fst.ts, 0)) : 0;
+			if (SYSROOT || age <= 60) {
+				has_fan = true;
+				fan_state_read = true;
+				if (fst.actual_duty != null)
+					pwm = parseIntSafe(fst.actual_duty, null);
+				else if (fst.target_duty != null)
+					pwm = parseIntSafe(fst.target_duty, null);
+				if (fst.rpm != null && parseIntSafe(fst.rpm, -1) >= 0)
+					fan_rpm = parseIntSafe(fst.rpm, null);
+				fan_mode = fst.mode_effective || 'auto';
+				fan_mode_cn = mapFanModeCn(fan_mode);
+				fan_daemon = true;
+			}
+		}
+	}
+
+	if (!fan_state_read && !SYSROOT && has_zwrt_fan) {
 		let now = time();
 		let fdata = null;
 		if (_fanCache.val != null && (now - _fanCache.ts) <= 5) {
@@ -303,10 +375,10 @@ function readThermalAndFan() {
 			if (fdata.fan.rpm != null && int(fdata.fan.rpm) >= 0)
 				fan_rpm = int(fdata.fan.rpm);
 			fan_mode = fdata.fan.mode_effective || (fdata.config && fdata.config.mode) || 'auto';
-			fan_mode_cn = (fan_mode == 'auto') ? '智能' : (fan_mode == 'manual' ? '手动' : (fan_mode == 'crit_guard' ? '高温守护' : (fan_mode == 'selftest' ? '自检' : '兜底')));
+			fan_mode_cn = mapFanModeCn(fan_mode);
 			fan_daemon = !!fdata.daemon_running;
 		}
-	} else if (!SYSROOT && has_legacy_fan) {
+	} else if (!fan_state_read && !SYSROOT && has_legacy_fan) {
 		let fout = runCmd('/usr/bin/airpi-fanctl status 2>/dev/null');
 		for (let line in split(fout, '\n')) {
 			let kv = split(trim(line), '=');
@@ -431,6 +503,43 @@ function readWanSummary(boardName, fmDev) {
 		tx_bytes: isSafeIface(iface) ? (readNum(`/sys/class/net/${iface}/statistics/tx_bytes`) || 0) : 0,
 		rx_errors: isSafeIface(iface) ? (readNum(`/sys/class/net/${iface}/statistics/rx_errors`) || 0) : 0,
 		tx_errors: isSafeIface(iface) ? (readNum(`/sys/class/net/${iface}/statistics/tx_errors`) || 0) : 0
+	};
+}
+
+function readWan6Summary() {
+	let st = null;
+	if (SYSROOT) {
+		let raw = readfile(sp('/tmp/zwrt-dash-mock/wan6_status.json'));
+		if (raw) {
+			try { st = json(raw); } catch (e) {}
+		}
+	} else {
+		st = ubusCall('network.interface.wan6', 'status', {});
+	}
+	if (!st || type(st) != 'object') {
+		return { up: false, proto: '', ip6: '', prefix: '', dns6: [] };
+	}
+	let ip6 = '';
+	if (type(st['ipv6-address']) == 'array' && length(st['ipv6-address']) > 0) {
+		let a0 = st['ipv6-address'][0];
+		if (a0 && a0.address)
+			ip6 = a0.mask != null ? (a0.address + '/' + a0.mask) : a0.address;
+	}
+	let prefix = '';
+	if (type(st['ipv6-prefix']) == 'array' && length(st['ipv6-prefix']) > 0) {
+		let p0 = st['ipv6-prefix'][0];
+		if (p0 && p0.address)
+			prefix = p0.mask != null ? (p0.address + '/' + p0.mask) : p0.address;
+	}
+	let dns6 = [];
+	if (type(st['dns-server']) == 'array' && length(st['dns-server']) > 0)
+		dns6 = slice(st['dns-server'], 0, 2);
+	return {
+		up: !!st.up,
+		proto: st.proto || '',
+		ip6,
+		prefix,
+		dns6
 	};
 }
 
@@ -996,13 +1105,15 @@ function readWifiAndStations(u) {
 		} catch (e) {}
 	}
 
-	// Collect iw info (15s cached) + station dump + bridge fdb in ONE batched shell command
+	// Collect iw info (15s cached) + station dump + bridge fdb + ip -6 neigh in ONE batched shell command
 	let iwInfoRaw = '';
 	let staRaw = '';
 	let fdbRaw = null;
+	let ip6NeighRaw = '';
 	if (SYSROOT) {
 		iwInfoRaw = readfile(sp('/tmp/zwrt-dash-mock/iw_info.txt')) || '';
 		staRaw = readfile(sp('/tmp/zwrt-dash-mock/iw_stations.txt')) || '';
+		ip6NeighRaw = readfile(sp('/tmp/zwrt-dash-mock/ip6_neigh.txt')) || '';
 	} else {
 		let ifnames = [];
 		for (let ifn in keys(ifaceToMeta)) {
@@ -1011,7 +1122,7 @@ function readWifiAndStations(u) {
 		}
 		if (!length(ifnames)) {
 			for (let d in (lsdir('/sys/class/net') || [])) {
-				if (match(d, /^(phy\d+-ap\d+|wlan\d+|ra[x0-9]+|apcli\d+)$/) && isSafeIface(d))
+				if (match(d, /^(phy[0-9]+-ap[0-9]+|wlan[0-9]+|ra[x0-9]+|apcli[0-9]+)$/) && isSafeIface(d))
 					push(ifnames, d);
 			}
 		}
@@ -1020,24 +1131,28 @@ function readWifiAndStations(u) {
 		let needIwInfo = (length(ifnames) > 0) && (_iwInfoCache.key != listStr || (now - _iwInfoCache.ts) > 15);
 		let cmdParts = [];
 		if (needIwInfo) {
-			push(cmdParts, `printf '===ZW_IW_INFO===\\n'; for i in ${listStr}; do iw dev "$i" info 2>/dev/null; n=$(iwinfo "$i" info 2>/dev/null | sed -n 's/.*Noise:[[:space:]]*\\(-\\?[0-9]\\+\\).*/\\1/p' | head -n1); [ -n "$n" ] && echo "	noise: $n dBm"; done`);
+			push(cmdParts, `printf '===ZW_IW_INFO===\\n'; for i in ${listStr}; do iw dev "$i" info 2>/dev/null; n=$(iwinfo "$i" info 2>/dev/null | sed -n 's/.*Noise:[[:space:]]*\\(-\\{0,1\\}[0-9][0-9]*\\).*/\\1/p' | head -n1); [ -n "$n" ] && echo "	noise: $n dBm"; done`);
 		}
 		if (length(ifnames) > 0) {
 			push(cmdParts, `printf '===ZW_IW_STA===\\n'; for i in ${listStr}; do iw dev "$i" station dump 2>/dev/null; done`);
 		}
 		push(cmdParts, `printf '===ZW_FDB===\\n'; bridge fdb show 2>/dev/null`);
+		push(cmdParts, `printf '===ZW_IP6===\\n'; ip -6 neigh show 2>/dev/null`);
 		let batch = runCmd(join('; ', cmdParts));
 		let curSec = '';
 		let infoLines = [];
 		let staLines = [];
 		let fdbLines = [];
+		let ip6Lines = [];
 		for (let line in split(batch, '\n')) {
 			if (line == '===ZW_IW_INFO===') { curSec = 'info'; continue; }
 			if (line == '===ZW_IW_STA===') { curSec = 'sta'; continue; }
 			if (line == '===ZW_FDB===') { curSec = 'fdb'; continue; }
+			if (line == '===ZW_IP6===') { curSec = 'ip6'; continue; }
 			if (curSec == 'info') push(infoLines, line);
 			else if (curSec == 'sta') push(staLines, line);
 			else if (curSec == 'fdb') push(fdbLines, line);
+			else if (curSec == 'ip6') push(ip6Lines, line);
 		}
 		if (needIwInfo) {
 			iwInfoRaw = join('\n', infoLines);
@@ -1047,6 +1162,7 @@ function readWifiAndStations(u) {
 		}
 		staRaw = join('\n', staLines);
 		fdbRaw = join('\n', fdbLines);
+		ip6NeighRaw = join('\n', ip6Lines);
 	}
 
 	let iwMap = parseIwInfoBlock(iwInfoRaw);
@@ -1098,8 +1214,51 @@ function readWifiAndStations(u) {
 		radios,
 		stations_list: stations,
 		stations: length(stations),
-		fdb_raw: fdbRaw
+		fdb_raw: fdbRaw,
+		ip6_neigh_raw: ip6NeighRaw
 	};
+}
+
+function parseIp6Neighbors(raw) {
+	let macToIps = {};
+	let seen = {};
+	if (!raw)
+		return macToIps;
+	for (let line in split(raw, '\n')) {
+		let t = trimStr(line);
+		if (!t)
+			continue;
+		let u = uc(t);
+		if (index(u, 'FAILED') >= 0 || index(u, 'INCOMPLETE') >= 0)
+			continue;
+		let parts = split(replace(t, /\s+/g, ' '), ' ');
+		if (length(parts) < 5)
+			continue;
+		let ip6 = lc(parts[0]);
+		if (index(ip6, ':') < 0)
+			continue;
+		let mac = '';
+		for (let i = 1; i < length(parts) - 1; i++) {
+			if (parts[i] == 'lladdr') {
+				mac = lc(parts[i + 1]);
+				break;
+			}
+		}
+		if (!mac || !match(mac, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/) || isMulticastMac(mac))
+			continue;
+		let dk = mac + '|' + ip6;
+		if (seen[dk])
+			continue;
+		seen[dk] = true;
+		if (!macToIps[mac])
+			macToIps[mac] = [];
+		// Prioritize global / ULA addresses ahead of fe80:: link-local
+		if (index(ip6, 'fe80:') == 0)
+			push(macToIps[mac], ip6);
+		else
+			unshift(macToIps[mac], ip6);
+	}
+	return macToIps;
 }
 
 function isMulticastMac(mac) {
@@ -1262,9 +1421,10 @@ function readDashConfig(u) {
 	return { aliases, prefs };
 }
 
-function buildUnifiedClients(wifiData, fdbData, netData, aliases) {
+function buildUnifiedClients(wifiData, fdbData, netData, aliases, ip6ByMac) {
 	let byMac = {};
 	let list = [];
+	let v6Map = ip6ByMac || {};
 
 	// 1. Active Wi-Fi stations
 	for (let st in (wifiData.stations_list || [])) {
@@ -1418,9 +1578,63 @@ function buildUnifiedClients(wifiData, fdbData, netData, aliases) {
 		push(list, entry);
 	}
 
-	// Provide legacy `name` field for backward compatibility
-	for (let c in list)
+	// 4. Static-IP wired hosts visible in ARP table (not in iw, FDB, or DHCP)
+	for (let mac in keys(netData.arp)) {
+		if (byMac[mac] || isMulticastMac(mac))
+			continue;
+		let a = netData.arp[mac];
+		if (!a || !a.ip)
+			continue;
+		let dev = a.dev || '';
+		if (dev != '' && dev != 'br-lan' && index(dev, 'lan') < 0 && index(dev, 'eth') < 0)
+			continue;
+		let al = aliases[mac];
+		let entry = {
+			mac,
+			ip: a.ip,
+			dhcp_name: '',
+			alias: (al && al.name) || '',
+			icon: (al && al.icon) || 'auto',
+			ignore_signal_warn: false,
+			type: 'wired',
+			online: true,
+			radio: '',
+			band: '静态 IP',
+			band_key: 'wired',
+			ssid: '',
+			ifname: dev,
+			port: '',
+			port_label: 'LAN',
+			port_speed: 0,
+			shared_port: false,
+			signal_dbm: null,
+			signal_avg_dbm: null,
+			noise_dbm: null,
+			rx_rate_mbps: null,
+			tx_rate_mbps: null,
+			rx_width_mhz: null,
+			tx_width_mhz: null,
+			rx_mcs: '',
+			tx_mcs: '',
+			generation: 'LAN',
+			rx_bytes: 0,
+			tx_bytes: 0,
+			tx_packets: 0,
+			tx_retries: 0,
+			tx_failed: 0,
+			connected_sec: 0,
+			inactive_ms: 0,
+			wmm: false
+		};
+		byMac[mac] = entry;
+		push(list, entry);
+	}
+
+	// Provide legacy `name` field & attach IPv6 neighbor list
+	for (let c in list) {
 		c.name = c.alias || c.dhcp_name || c.ip || c.mac;
+		c.ipv6 = v6Map[c.mac] || [];
+	}
 
 	return {
 		clients: slice(list, 0, 256),
@@ -1565,6 +1779,7 @@ const methods = {
 
 			let fm_dev = has_modem ? (u.get('network', 'fm350', 'device') || 'eth2') : '';
 			let wan = readWanSummary(board_name, fm_dev);
+			let wan6 = readWan6Summary();
 			let fm350 = readFm350(fm_dev || wan.iface);
 			let ports = readPhysicalPorts(board_name, fm_dev, wan.iface);
 
@@ -1605,16 +1820,22 @@ const methods = {
 
 			let wifiData = readWifiAndStations(u);
 			let fdbData = readBridgeFdb(ports, wifiData.fdb_raw);
+			let ip6ByMac = parseIp6Neighbors(wifiData.ip6_neigh_raw);
 			let netData = readDhcpAndArp();
 			let dashCfg = readDashConfig(u);
-			let unified = buildUnifiedClients(wifiData, fdbData, netData, dashCfg.aliases);
+			let unified = buildUnifiedClients(wifiData, fdbData, netData, dashCfg.aliases, ip6ByMac);
 			let ct = readConntrackStats();
 			let blockedMap = readBlockedMacs(u);
 
-			// Attach per-client live conntrack counts, block flags & per-port wired client counts
+			// Attach per-client live conntrack counts (IPv4 + IPv6), block flags & per-port wired client counts
 			let wiredPerPort = {};
 			for (let c in unified.clients) {
-				c.conns = (c.ip && ct.per_ip[c.ip]) ? ct.per_ip[c.ip] : 0;
+				let conns = (c.ip && ct.per_ip[c.ip]) ? ct.per_ip[c.ip] : 0;
+				for (let v6 in (c.ipv6 || [])) {
+					if (ct.per_ip[v6])
+						conns += ct.per_ip[v6];
+				}
+				c.conns = conns;
 				c.blocked = !!blockedMap[c.mac];
 				if (c.type == 'wired' && c.port)
 					wiredPerPort[c.port] = (wiredPerPort[c.port] || 0) + 1;
@@ -1622,18 +1843,30 @@ const methods = {
 			for (let p in ports)
 				p.clients_count = wiredPerPort[p.dev] || 0;
 
-			// Zero-fork read of cached OTA firmware, Store hot-update & Fix patch alerts
+			// Zero-fork read of cached OTA firmware, Store hot-update, Fix patch & Wizard onboarding status
 			let ota_fw_update = false;
+			let ota_latest = '';
 			let store_hot_updates = 0;
 			let fix_pending = 0;
 			let fix_critical = 0;
+			let wiz_completed = false;
+			let wiz_role = '';
 			if (has_ota) {
 				let chk_raw = readfile(sp('/tmp/zwrt-ota-check.json'));
 				if (chk_raw) {
 					let chk = null;
 					try { chk = json(chk_raw); } catch (e) {}
-					if (chk && chk.update) ota_fw_update = true;
+					if (chk) {
+						if (chk.update) ota_fw_update = true;
+						if (type(chk.latest) == 'string') ota_latest = trimStr(chk.latest);
+					}
 				}
+			}
+			if (has_wizard) {
+				try {
+					wiz_completed = (u.get('zwrt_wizard', 'main', 'completed') == '1');
+					wiz_role = trimStr(u.get('zwrt_wizard', 'main', 'role') || '');
+				} catch (e) {}
 			}
 			if (has_store || has_ota) {
 				let hot_raw = readfile(sp('/tmp/zwrt-store-hotlist-cache.json'))
@@ -1642,7 +1875,7 @@ const methods = {
 					let hot = null;
 					try { hot = json(hot_raw); } catch (e) {}
 					if (hot && hot.data && hot.data.updates_count != null)
-						store_hot_updates = int(hot.data.updates_count);
+						store_hot_updates = parseIntSafe(hot.data.updates_count, 0);
 				}
 			}
 			if (has_fix) {
@@ -1651,14 +1884,14 @@ const methods = {
 					let fx = null;
 					try { fx = json(fix_raw); } catch (e) {}
 					if (fx) {
-						if (fx.pending_count != null) fix_pending = int(fx.pending_count);
-						if (fx.critical_count != null) fix_critical = int(fx.critical_count);
+						if (fx.pending_count != null) fix_pending = parseIntSafe(fx.pending_count, 0);
+						if (fx.critical_count != null) fix_critical = parseIntSafe(fx.critical_count, 0);
 					}
 				}
 			}
 
 			return {
-				version: '2.7.0',
+				version: '2.8.0',
 				ts: time(),
 				conntrack: {
 					count: ct.count,
@@ -1688,7 +1921,13 @@ const methods = {
 				},
 				ota: {
 					firmware_update: ota_fw_update,
+					latest: ota_latest,
 					hot_updates: store_hot_updates
+				},
+				wizard: {
+					installed: has_wizard,
+					completed: wiz_completed,
+					role: wiz_role
 				},
 				store: {
 					hot_updates: store_hot_updates
@@ -1705,7 +1944,7 @@ const methods = {
 					kernel,
 					build_tag: readBuildTag(),
 					lan_ip: readLanIp(u),
-					uptime: int(split(up_raw, ' ')[0] || 0),
+					uptime: parseIntSafe(split(up_raw, '.')[0], 0),
 					load: [ load_parts[0] || '0.00', load_parts[1] || '0.00', load_parts[2] || '0.00' ],
 					cpu: readCpuStat(),
 					mem: readMemInfo(),
@@ -1715,6 +1954,7 @@ const methods = {
 				ports,
 				uplink,
 				wan,
+				wan6,
 				fm350,
 				services: {
 					openbox: openbox_running,
@@ -1882,9 +2122,8 @@ const methods = {
 			for (let line in split(out, '\n')) {
 				let parts = split(trimStr(line), '|');
 				if (length(parts) >= 4) {
-					let loss = int(parts[2] || '100');
-					let avgStr = parts[3] || '';
-					let avg = length(avgStr) ? (0 + avgStr) : null;
+					let loss = parseIntSafe(parts[2], 100);
+					let avg = parseFloatSafe(parts[3]);
 					byId[parts[0]] = {
 						ok: (loss < 100 && avg != null),
 						avg_ms: avg != null ? (int(avg * 10 + 0.5) / 10) : null,
@@ -1990,28 +2229,72 @@ const methods = {
 				return { ok: false, error: 'invalid_mac' };
 
 			let doBlock = !!args.block;
-			let secId = 'zd_blk_' + replace(mac, /:/g, '');
+			let macKey = replace(mac, /:/g, '');
+			let baseSec = 'zd_blk_' + macKey;
 			let u = cursor();
+			let zones = [ 'wan' ];
+			let zSeen = { wan: true };
+			try {
+				u.foreach('firewall', 'forwarding', (s) => {
+					let dst = trimStr(s.dest || '');
+					if (s.src == 'lan' && dst && dst != 'lan' && dst != '*' && match(dst, /^[a-zA-Z0-9_]+$/) && !zSeen[dst]) {
+						zSeen[dst] = true;
+						push(zones, dst);
+					}
+				});
+			} catch (e) {}
+
 			if (doBlock) {
-				u.set('firewall', secId, 'rule');
-				u.set('firewall', secId, 'name', 'zwrt_dash_block_' + mac);
-				u.set('firewall', secId, 'src', 'lan');
-				u.set('firewall', secId, 'dest', 'wan');
-				u.set('firewall', secId, 'src_mac', mac);
-				u.set('firewall', secId, 'target', 'REJECT');
-				u.set('firewall', secId, 'enabled', '1');
+				for (let z in zones) {
+					let secId = (z == 'wan') ? baseSec : (baseSec + '_' + z);
+					u.set('firewall', secId, 'rule');
+					u.set('firewall', secId, 'name', 'zwrt_dash_block_' + mac);
+					u.set('firewall', secId, 'src', 'lan');
+					u.set('firewall', secId, 'dest', z);
+					u.set('firewall', secId, 'src_mac', mac);
+					u.set('firewall', secId, 'target', 'REJECT');
+					u.set('firewall', secId, 'enabled', '1');
+				}
 			} else {
-				u.delete('firewall', secId);
+				let toDel = [ baseSec ];
+				let delSeen = {};
+				delSeen[baseSec] = true;
+				try {
+					u.foreach('firewall', 'rule', (sec) => {
+						let sn = sec['.name'] || '';
+						if (!sn || delSeen[sn]) return;
+						if (index(sn, baseSec + '_') == 0 || sec.name == ('zwrt_dash_block_' + mac)) {
+							delSeen[sn] = true;
+							push(toDel, sn);
+						}
+					});
+				} catch (e) {}
+				for (let sn in toDel)
+					u.delete('firewall', sn);
 			}
 			u.commit('firewall');
 
-			if (!SYSROOT)
-				runCmd('/etc/init.d/firewall reload >/dev/null 2>&1 &');
+			if (!SYSROOT) {
+				let flushCmd = '/etc/init.d/firewall reload >/dev/null 2>&1';
+				if (doBlock) {
+					// Immediately terminate active conntrack flows & hw/sw flowtable entries for this client
+					let netData = readDhcpAndArp();
+					let cIp = (netData.arp[mac] && netData.arp[mac].ip) || (netData.dhcp[mac] && netData.dhcp[mac].ip) || '';
+					let extra = '';
+					if (cIp && match(cIp, /^[0-9.]+$/))
+						extra += `; command -v conntrack >/dev/null 2>&1 && conntrack -D -s ${shellSq(cIp)} >/dev/null 2>&1 || true`;
+					extra += '; command -v nft >/dev/null 2>&1 && nft flush flowtable inet fw4 ft >/dev/null 2>&1 || true';
+					runCmd('(' + flushCmd + extra + ') </dev/null >/dev/null 2>&1 &');
+				} else {
+					runCmd('(' + flushCmd + ') </dev/null >/dev/null 2>&1 &');
+				}
+			}
 
 			return {
 				ok: true,
 				mac,
 				blocked: doBlock,
+				zones: doBlock ? zones : [],
 				method: SYSROOT ? 'mock' : 'fw4'
 			};
 		}
@@ -2042,7 +2325,7 @@ const methods = {
 				'if command -v curl >/dev/null 2>&1; then ' +
 				'  curl -fsSL -4 --connect-timeout 3 --max-time 4 "$1" 2>/dev/null || curl -fsSL -4 --connect-timeout 3 --max-time 4 "$2" 2>/dev/null; ' +
 				'elif command -v uclient-fetch >/dev/null 2>&1; then ' +
-				'  uclient-fetch -qO- -T 4 "$1" 2>/dev/null || uclient-fetch -qO- -T 4 "$2" 2>/dev/null; ' +
+				'  uclient-fetch -4 -qO- -T 4 "$1" 2>/dev/null || uclient-fetch -4 -qO- -T 4 "$2" 2>/dev/null; ' +
 				'fi; ' +
 				'}; ' +
 				'(ip=$(fetch_ip "https://myip.ipip.net/s" "https://4.ipw.cn" | tr -d "\\r\\n "); printf "direct|%s\\n" "$ip") & ' +
@@ -2258,9 +2541,9 @@ const methods = {
 				return { ok: true, action: act, method: 'mock' };
 
 			if (act == 'wan_reconnect') {
-				runCmd('(ifup wan) >/dev/null 2>&1 &');
+				runCmd('(ifup wan) </dev/null >/dev/null 2>&1 &');
 			} else {
-				runCmd('(ubus call luci.fm350 reconnect "{}" || ifup fm350) >/dev/null 2>&1 &');
+				runCmd('(ubus call luci.fm350 dial "{}" || ifup fm350) </dev/null >/dev/null 2>&1 &');
 			}
 			return { ok: true, action: act, method: 'live' };
 		}

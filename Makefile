@@ -9,7 +9,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-zwrt-dash
-PKG_VERSION:=2.7.0
+PKG_VERSION:=2.8.0
 PKG_RELEASE:=1
 
 PKG_LICENSE:=MIT
@@ -23,7 +23,7 @@ define Package/$(PKG_NAME)
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
   TITLE:=ZWRT 硬件状态与网络拓扑仪表盘
-  DEPENDS:=+luci-base +rpcd-mod-ucode
+  DEPENDS:=+luci-base +rpcd-mod-ucode +ucode-mod-fs +ucode-mod-uci +ucode-mod-ubus
   CONFLICTS:=luci-app-ap3000m-dash
   PKGARCH:=all
 endef
@@ -108,6 +108,22 @@ define Package/$(PKG_NAME)/postinst
 if [ -x /etc/uci-defaults/95-zwrt-dash ]; then
 	/etc/uci-defaults/95-zwrt-dash >/dev/null 2>&1 || true
 fi
+exit 0
+endef
+
+define Package/$(PKG_NAME)/prerm
+#!/bin/sh
+[ -n "$${IPKG_INSTROOT}" ] && exit 0
+if [ -f /etc/crontabs/root ] && grep -q '# zwrt-ledsched' /etc/crontabs/root 2>/dev/null; then
+	grep -v '# zwrt-ledsched' /etc/crontabs/root > /tmp/zwrt-dash-cron.tmp 2>/dev/null || : > /tmp/zwrt-dash-cron.tmp
+	if ! cmp -s /tmp/zwrt-dash-cron.tmp /etc/crontabs/root 2>/dev/null; then
+		mv -f /tmp/zwrt-dash-cron.tmp /etc/crontabs/root
+		[ -x /etc/init.d/cron ] && /etc/init.d/cron reload >/dev/null 2>&1 || true
+	else
+		rm -f /tmp/zwrt-dash-cron.tmp
+	fi
+fi
+[ -x /etc/init.d/led ] && /etc/init.d/led restart >/dev/null 2>&1 || true
 exit 0
 endef
 

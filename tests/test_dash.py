@@ -29,12 +29,23 @@ class ZwrtDashTests(unittest.TestCase):
     def test_package_layout_makefile_menu_acl_and_assets(self):
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         self.assertIn("PKG_NAME:=luci-app-zwrt-dash", makefile)
-        self.assertIn("PKG_VERSION:=2.7.0", makefile)
-        # Guard against ucode regex NUL syntax error on newer ImmortalWrt ucode
+        self.assertIn("PKG_VERSION:=2.8.0", makefile)
+        self.assertIn("+ucode-mod-fs", makefile)
+        self.assertIn("+ucode-mod-uci", makefile)
+        self.assertIn("+ucode-mod-ubus", makefile)
+        self.assertIn("Package/$(PKG_NAME)/prerm", makefile)
+        self.assertIn("# zwrt-ledsched", makefile)
+        # Guard against ucode regex/method syntax errors and GNU sed extensions
         for uc_path in (ROOT / "root").rglob("*.uc"):
             uc_text = uc_path.read_text(encoding="utf-8")
             self.assertNotIn("/\\x00/", uc_text)
             self.assertNotIn("/\\x00/g", uc_text)
+            self.assertNotIn("(?:", uc_text)
+            self.assertIsNone(re.search(r"/[^/\n]*\[[^\]]*\\[sdw]", uc_text), f"{uc_path.name} has POSIX-invalid \\[sdw] inside [...]")
+            for js_meth in (".toUpperCase(", ".toLowerCase(", ".startsWith(", ".endsWith(", ".includes("):
+                self.assertNotIn(js_meth, uc_text, f"{uc_path.name} uses JS method {js_meth}")
+            self.assertNotIn("\\?", uc_text, "BusyBox sed BRE rejects \\?; use \\{0,1\\}")
+            self.assertNotIn("\\+", uc_text, "BusyBox sed BRE rejects \\+; use [0-9][0-9]*")
         self.assertIn("CONFLICTS:=luci-app-ap3000m-dash", makefile)
         self.assertIn("PKGARCH:=all", makefile)
         self.assertNotIn("$$f", makefile, "Must not use shell $$var loops inside OpenWrt BuildPackage install")
@@ -64,6 +75,9 @@ class ZwrtDashTests(unittest.TestCase):
         css = (ROOT / "htdocs/luci-static/resources/view/zwrt-dash/overview.css").read_text(encoding="utf-8")
         clean_css = re.sub(r"/\*[\s\S]*?\*/", "", css)
         self.assertEqual(clean_css.count("{"), clean_css.count("}"))
+        self.assertNotIn("backdrop-filter", clean_css, "RF-5: overview.css must have ZERO backdrop-filter rules")
+        self.assertNotIn("#333", clean_css)
+        self.assertNotIn("#e6e6e6", clean_css)
         self.assertIn(':root[data-theme="dark"] .dt-page.zd-page', css)
         self.assertIn("html.dark .dt-page.zd-page", css)
         for css_tok in (
@@ -85,11 +99,19 @@ class ZwrtDashTests(unittest.TestCase):
 
         ov_js = (ROOT / "htdocs/luci-static/resources/view/zwrt-dash/overview.js").read_text(encoding="utf-8")
         for tok in (
-            "?v=2.7.0",
+            "?v=2.8.0",
             "admin/zwrt-store",
             "admin/system/zwrt-fix",
+            "admin/system/zwrt-wizard",
             "data.store",
             "data.fix",
+            "data.wizard",
+            "fm.available",
+            "fm.active",
+            "ota.latest",
+            "lanesBusy",
+            "pollInFlight",
+            "utf8ByteLength",
             'data-zd="quality-host"',
             'data-zd="insights-row"',
             'data-zd="radar-host"',
@@ -100,6 +122,17 @@ class ZwrtDashTests(unittest.TestCase):
             "is-single",
         ):
             self.assertIn(tok, ov_js)
+        self.assertNotIn("fm.present", ov_js)
+        self.assertNotIn("fm.online", ov_js)
+        self.assertNotIn("v2.6", ov_js)
+
+        drawer_js = (ROOT / "htdocs/luci-static/resources/zwrt_dash/drawer.js").read_text(encoding="utf-8")
+        self.assertNotIn("c.iface", drawer_js, "RF-5: drawer Kick button must use c.ifname, not c.iface")
+        self.assertIn("c.ifname", drawer_js)
+        self.assertNotIn("admin/network/fm350", drawer_js, "RF-5: 5G drawer must link to admin/modem/fm350/overview")
+        self.assertIn("admin/modem/fm350/overview", drawer_js)
+        self.assertIn("admin/network/zwrt-behav", drawer_js)
+        self.assertIn("c.ipv6", drawer_js)
 
         menu = json.loads((ROOT / "root/usr/share/luci/menu.d/luci-app-zwrt-dash.json").read_text(encoding="utf-8"))
         self.assertEqual(menu["admin/status/dashboard"]["order"], 0)
@@ -222,7 +255,13 @@ class ZwrtDashTests(unittest.TestCase):
         self.assertIn("FM350_CACHE_FILE", uc)
         self.assertIn("function ubusCall(", uc)
         self.assertIn("function scanServiceProcs(", uc)
-        self.assertIn("version: '2.7.0'", uc)
+        self.assertIn("version: '2.8.0'", uc)
+        self.assertIn("luci.fm350 dial", uc)
+        self.assertNotIn("luci.fm350 reconnect", uc)
+        self.assertIn("uclient-fetch -4", uc)
+        self.assertIn("/tmp/zwrt-fan/state.json", uc)
+        self.assertIn("临时覆写", uc)
+        self.assertIn("conntrack -D", uc)
         self.assertIn("protocols", uc)
         self.assertIn("sampled", uc)
         self.assertIn("length(line) > 0", uc, "ucode fp.read('line') returns empty string '' on EOF")
@@ -354,6 +393,49 @@ for (let n = 0; n < 120; n++) qStore.ingest(s3);
 const rCap = qStore.ingest(s3);
 assert.strictEqual(rCap.qualityHist.length, zmodel.MAX_SAMPLES);
 assert.strictEqual(rCap.qualityHist.length, rCap.tsHist.length);
+
+// RF-5: fix.critical_count > 0 escalates Hero Health to bad/attention
+const pFixCrit = JSON.parse(JSON.stringify(basePayload));
+pFixCrit.clients = [basePayload.clients[0]]; // clean clients
+pFixCrit.fix = {{ pending_count: 2, critical_count: 1 }};
+const dFix = zmodel.createStore().ingest(pFixCrit);
+assert.strictEqual(dFix.health.tone, 'bad', 'critical fix patches must escalate health tone to bad');
+assert.ok(dFix.health.attentionCount >= 1);
+assert.ok(dFix.health.attention.some(a => a.text.includes('高危')));
+
+// RF-5: drawer.js renders Kick button via c.ifname, 5G link admin/modem/fm350/overview, zwrt-behav link & IPv6
+const zcharts = loadLuciMod('htdocs/luci-static/resources/zwrt_dash/charts.js', {{ baseclass, zfmt }});
+const ztopo = loadLuciMod('htdocs/luci-static/resources/zwrt_dash/topology.js', {{ baseclass, zfmt }});
+const mockDoc = {{
+	createElement: () => ({{
+		className: '', innerHTML: '', attrs: {{}},
+		classList: {{ add() {{}}, remove() {{}}, toggle() {{}} }},
+		setAttribute(k, v) {{ this.attrs[k] = v; }},
+		addEventListener() {{}},
+		querySelector: () => null,
+		querySelectorAll: () => [],
+		appendChild() {{}}
+	}}),
+	addEventListener() {{}},
+	removeEventListener() {{}}
+}};
+const mockL = {{ url: (p) => '/cgi-bin/luci/' + p }};
+const zdrawer = loadLuciMod('htdocs/luci-static/resources/zwrt_dash/drawer.js', {{ baseclass, zfmt, zcharts, ztopo, document: mockDoc, L: mockL }});
+const panels = [];
+const host = {{ appendChild(el) {{ panels.push(el); }} }};
+const drw = zdrawer.createDrawer(host, {{}});
+const dSample = JSON.parse(JSON.stringify(basePayload));
+dSample.capabilities.behav = true;
+dSample.clients[0].ifname = 'phy1-ap0';
+dSample.clients[0].ipv6 = ['240e:1234::50'];
+const derSample = zmodel.createStore().ingest(dSample);
+drw.open('client', 'a4:5e:60:11:22:33', dSample, derSample, {{ unit: 'bits' }});
+const clientHtml = panels[1].innerHTML;
+assert.ok(clientHtml.includes('data-kick-iface="phy1-ap0"'), 'Kick button must render from c.ifname');
+assert.ok(clientHtml.includes('admin/network/zwrt-behav'), 'Client drawer must link to admin/network/zwrt-behav');
+assert.ok(clientHtml.includes('240e:1234::50'), 'Client drawer must display IPv6 address');
+drw.open('uplink_5g', '', dSample, derSample, {{ unit: 'bits' }});
+assert.ok(panels[1].innerHTML.includes('admin/modem/fm350/overview'), '5G drawer must link to admin/modem/fm350/overview');
 console.log('NODE_LOGIC_OK');
 """
         res = subprocess.run([NODE, "-e", script], capture_output=True, text=True)
@@ -543,7 +625,35 @@ console.log('BATCH1_CHARTS_OK');
             # sync-cron installs cron entry when enabled=1
             res4 = subprocess.run(["sh", script, "sync-cron"], env=env, capture_output=True, text=True)
             self.assertEqual(res4.returncode, 0, res4.stderr)
-            self.assertIn("zwrt-ledsched tick", (sr / "etc/crontabs/root").read_text(encoding="utf-8"))
+            cron_p = sr / "etc/crontabs/root"
+            self.assertIn("zwrt-ledsched tick", cron_p.read_text(encoding="utf-8"))
+
+            # RF-5: sync-cron must NOT touch /etc/crontabs/root inode/mtime when unchanged (Flash protection)
+            st_before = cron_p.stat()
+            res5 = subprocess.run(["sh", script, "sync-cron"], env=env, capture_output=True, text=True)
+            self.assertEqual(res5.returncode, 0, res5.stderr)
+            st_after = cron_p.stat()
+            self.assertEqual(st_before.st_ino, st_after.st_ino, "sync-cron must not rewrite unchanged crontab")
+
+            # RF-5: apply_restore invokes /etc/init.d/led restart to recover netdev LEDs
+            led_init = sr / "etc/init.d/led"
+            led_init.parent.mkdir(parents=True, exist_ok=True)
+            led_log = sr / "tmp/led_init.log"
+            led_init.write_text(f'#!/bin/sh\necho "$*" >> "{led_log}"\n', encoding="utf-8")
+            led_init.chmod(0o755)
+            cfg.write_text(
+                "config ledsched 'led'\n\toption enabled '1'\n\toption start_time '23:00'\n\toption end_time '07:00'\n\toption manual_override ''\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["sh", script, "apply", "01:30"], env=env, check=True)
+            # Second dark tick while already dark should skip redundant sysfs writes
+            (led_dir / "brightness").write_text("99\n", encoding="utf-8")
+            subprocess.run(["sh", script, "apply", "01:35"], env=env, check=True)
+            self.assertEqual((led_dir / "brightness").read_text(encoding="utf-8").strip(), "99", "already-dark tick should skip redundant sysfs writes")
+            # Morning restore must call /etc/init.d/led restart
+            subprocess.run(["sh", script, "apply", "08:00"], env=env, check=True)
+            self.assertTrue(led_log.is_file(), "apply_restore must invoke /etc/init.d/led restart")
+            self.assertIn("restart", led_log.read_text(encoding="utf-8"))
 
     @unittest.skipUnless(UCODE, "ucode runtime required")
     def test_ucode_rpcd_multi_device_and_v2_endpoints(self):
@@ -569,6 +679,13 @@ let store = {
 	network: {
 		lan: { ipaddr: '192.168.10.1' },
 		fm350: { device: 'eth2' }
+	},
+	zwrt_wizard: {
+		main: { '.type': 'wizard', completed: '0', role: 'main' }
+	},
+	firewall: {
+		fwd_wan: { '.type': 'forwarding', src: 'lan', dest: 'wan' },
+		fwd_vpn: { '.type': 'forwarding', src: 'lan', dest: 'vpn' }
 	}
 };
 export function cursor() {
@@ -621,7 +738,17 @@ export function cursor() {
                     "proc/net/route": "Iface\tDestination\tGateway\n" + (ports[-1] if has_modem else ports[0]) + "\t00000000\t0100A8C0\n",
                     "proc/sys/net/ipv4/tcp_congestion_control": "bbr\n",
                     "tmp/dhcp.leases": "1799999999 aa:bb:cc:dd:ee:01 192.168.10.50 MacBook *\n1799999999 00:11:32:aa:bb:cc 192.168.10.60 Synology-NAS *\n",
-                    "proc/net/arp": "IP address HW type Flags HW address Mask Device\n192.168.10.50 0x1 0x2 aa:bb:cc:dd:ee:01 * br-lan\n192.168.10.60 0x1 0x2 00:11:32:aa:bb:cc * br-lan\n",
+                    "proc/net/arp": "IP address HW type Flags HW address Mask Device\n192.168.10.50 0x1 0x2 aa:bb:cc:dd:ee:01 * br-lan\n192.168.10.60 0x1 0x2 00:11:32:aa:bb:cc * br-lan\n192.168.10.99 0x1 0x2 11:22:33:44:55:66 * br-lan\n",
+                    "tmp/zwrt-dash-mock/ip6_neigh.txt": "fd00::50 dev br-lan lladdr aa:bb:cc:dd:ee:01 REACHABLE\nfe80::1 dev br-lan lladdr aa:bb:cc:dd:ee:01 STALE\n",
+                    "tmp/zwrt-dash-mock/wan6_status.json": json.dumps({
+                        "up": True,
+                        "proto": "dhcpv6",
+                        "ipv6-address": [{"address": "240e:1234::1", "mask": 64}],
+                        "ipv6-prefix": [{"address": "240e:1234:5600::", "mask": 56}],
+                        "dns-server": ["2400:3200::1"],
+                    }),
+                    "tmp/zwrt-ota-check.json": json.dumps({"update": True, "latest": "v2026.12.28"}) + "\n",
+                    "tmp/zwrt-fan/state.json": json.dumps({"pid": 1, "ts": 2147483640, "actual_duty": 180, "rpm": 2100, "mode_effective": "override"}) + "\n",
                     "proc/sys/net/netfilter/nf_conntrack_count": "128\n",
                     "proc/sys/net/netfilter/nf_conntrack_max": "16384\n",
                     "proc/net/nf_conntrack": (
@@ -780,7 +907,17 @@ print(sprintf('%J\\n', {{ summary: out, bad, good, pref, probe, wolBad, wolOk, i
             self.assertEqual(res_ap.returncode, 0, res_ap.stderr + res_ap.stdout)
             bundle = json.loads(res_ap.stdout)
             data = bundle["summary"]
-            self.assertEqual(data["version"], "2.7.0")
+            self.assertEqual(data["version"], "2.8.0")
+            self.assertEqual(data["ota"]["latest"], "v2026.12.28")
+            self.assertTrue(data["ota"]["firmware_update"])
+            self.assertEqual(data["wizard"], {"installed": True, "completed": False, "role": "main"})
+            self.assertTrue(data["wan6"]["up"])
+            self.assertEqual(data["wan6"]["ip6"], "240e:1234::1/64")
+            self.assertEqual(data["wan6"]["prefix"], "240e:1234:5600::/56")
+            self.assertEqual(data["thermal"]["fan_mode"], "override")
+            self.assertEqual(data["thermal"]["fan_mode_cn"], "临时覆写")
+            self.assertEqual(data["thermal"]["fan_pwm"], 180)
+            self.assertEqual(data["thermal"]["fan_rpm"], 2100)
             self.assertTrue(data["capabilities"]["wizard"])
             self.assertTrue(data["capabilities"]["behav"])
             self.assertTrue(data["capabilities"]["files"])
@@ -825,7 +962,12 @@ print(sprintf('%J\\n', {{ summary: out, bad, good, pref, probe, wolBad, wolOk, i
             self.assertEqual(by_mac["aa:bb:cc:dd:ee:01"]["generation"], "Wi-Fi 6")
             self.assertEqual(by_mac["00:11:32:aa:bb:cc"]["type"], "wired")
             self.assertEqual(by_mac["00:11:32:aa:bb:cc"]["port"], "eth0")
-            self.assertEqual(by_mac["aa:bb:cc:dd:ee:01"]["conns"], 3)
+            # aa:bb:cc:dd:ee:01 has 3 IPv4 conntrack flows + 1 IPv6 (fd00::50) flow = 4!
+            self.assertEqual(by_mac["aa:bb:cc:dd:ee:01"]["conns"], 4)
+            self.assertIn("fd00::50", by_mac["aa:bb:cc:dd:ee:01"]["ipv6"])
+            # Static ARP-only host 192.168.10.99 must be included!
+            self.assertIn("11:22:33:44:55:66", by_mac)
+            self.assertEqual(by_mac["11:22:33:44:55:66"]["ip"], "192.168.10.99")
             self.assertEqual(by_mac["00:11:32:aa:bb:cc"]["conns"], 3)
             self.assertFalse(by_mac["00:11:32:aa:bb:cc"]["blocked"])
             self.assertTrue(bundle["ipChk"]["ok"])
@@ -833,6 +975,8 @@ print(sprintf('%J\\n', {{ summary: out, bad, good, pref, probe, wolBad, wolOk, i
             self.assertFalse(bundle["blkBad"]["ok"])
             self.assertTrue(bundle["blkOn"]["ok"])
             self.assertTrue(bundle["blkOn"]["blocked"])
+            self.assertIn("wan", bundle["blkOn"].get("zones", []))
+            self.assertIn("vpn", bundle["blkOn"].get("zones", []))
             after_by_mac = {c["mac"]: c for c in bundle["afterBlk"]["clients"]}
             self.assertTrue(after_by_mac["00:11:32:aa:bb:cc"]["blocked"])
             self.assertTrue(bundle["blkOff"]["ok"])

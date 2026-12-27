@@ -156,6 +156,13 @@ function kpiIconSvg(kind) {
 	return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' + (paths[kind] || paths.uplink) + '</svg>';
 }
 
+function utf8ByteLength(str) {
+	var s = String(str || '');
+	if (typeof TextEncoder !== 'undefined')
+		return new TextEncoder().encode(s).length;
+	return unescape(encodeURIComponent(s)).length;
+}
+
 return view.extend({
 	load: function() {
 		var cached = loadCachedSummary();
@@ -177,7 +184,7 @@ return view.extend({
 			var link = document.createElement('link');
 			link.id = 'zwrt-dash-css';
 			link.rel = 'stylesheet';
-			link.href = L.resource('view/zwrt-dash/overview.css') + '?v=2.7.0';
+			link.href = L.resource('view/zwrt-dash/overview.css') + '?v=2.8.0';
 			document.head.appendChild(link);
 		}
 
@@ -199,7 +206,7 @@ return view.extend({
 			'<div class="zd-orb is-ok" data-zd="orb"><span class="zd-orb-core"></span></div>' +
 			'<div class="zd-hero-copy">' +
 			'<h2 class="zd-hero-title" data-zd="headline">正在加载遥测…</h2>' +
-			'<div class="zd-hero-sub" data-zd="subtitle">ZWRT 硬件仪表盘 v2.6</div>' +
+			'<div class="zd-hero-sub" data-zd="subtitle">ZWRT 硬件仪表盘 v2.8</div>' +
 			'</div>' +
 			'</div>' +
 			'<div class="zd-hero-controls">' +
@@ -273,11 +280,14 @@ return view.extend({
 		var latestData = null;
 		var latestDerived = null;
 		var pollTick = 0;
+		var pollInFlight = false;
 		var radarBand = 'all';
 		var radarBusy = false;
 		var radarDirty = false;
 		var qualityBusy = false;
 		var qualityDirty = false;
+		var lanesBusy = false;
+		var lanesDirty = false;
 
 		var drawer = zdrawer.createDrawer(root, {
 			onSaveAlias: function(payload) {
@@ -655,11 +665,25 @@ return view.extend({
 					href: L.url('admin/system/zwrt-fix')
 				});
 			}
+			if (data.wizard && data.wizard.installed) {
+				var wzInfo = data.wizard;
+				var roleMap = { main: '主路由', bypass: '旁路由', ap: '纯无线 AP' };
+				ecoRows.push({
+					label: '快速设置向导',
+					val: wzInfo.completed ? ('已完成 · ' + (roleMap[wzInfo.role] || wzInfo.role || '已配置')) : '未完成向导 · 点击配置',
+					tone: wzInfo.completed ? 'ok' : 'warn',
+					href: L.url('admin/system/zwrt-wizard')
+				});
+			}
 			if (caps.ota) {
+				var otaInfo = data.ota || {};
+				var otaVal = otaInfo.firmware_update
+					? ('发现新版本' + (otaInfo.latest ? (' ' + otaInfo.latest) : ' · 点击升级'))
+					: (otaInfo.latest ? ('已是最新 · ' + otaInfo.latest) : '整机固件检查与一键升级');
 				ecoRows.push({
 					label: '在线 OTA 升级',
-					val: '整机固件检查与一键升级',
-					tone: 'info',
+					val: otaVal,
+					tone: otaInfo.firmware_update ? 'warn' : 'info',
 					href: L.url(caps.ota_path)
 				});
 			}
@@ -774,9 +798,10 @@ return view.extend({
 					'class': 'btn cbi-button cbi-button-apply',
 					'click': function() {
 						var ssid = (ssidInp.value || '').trim();
+						var ssidBytes = utf8ByteLength(ssid);
 						var key = keyInp.value || '';
-						if (!ssid || ssid.length > 32) {
-							msgEl.textContent = 'Wi-Fi 名称长度需为 1–32 字符';
+						if (!ssid || ssidBytes > 32) {
+							msgEl.textContent = 'Wi-Fi 名称长度需为 1–32 字节（中文每字占 3 字节，当前 ' + ssidBytes + ' 字节）';
 							return;
 						}
 						if (key.length > 0 && (key.length < 8 || key.length > 63)) {
@@ -823,6 +848,8 @@ return view.extend({
 						saveBtn
 					])
 				]);
+			}).catch(function() {
+				if (window.zwToast) window.zwToast('获取无线接口配置失败，请稍后重试', 'error');
 			});
 		}
 
@@ -901,12 +928,19 @@ return view.extend({
 						saveBtn
 					])
 				]);
+			}).catch(function() {
+				if (window.zwToast) window.zwToast('获取 LED 夜间熄灯状态失败，请稍后重试', 'error');
 			});
 		}
 
-		function renderCharts(data, derived) {
+		function renderCharts(data, derived, force) {
 			var lanesHost = root.querySelector('[data-zd="lanes-host"]');
 			if (!lanesHost) return;
+			if (lanesBusy && !force) {
+				lanesDirty = true;
+				return;
+			}
+			lanesDirty = false;
 			var up = data.uplink || data.wan || {};
 			var radios = (data.wifi && data.wifi.radios) || [];
 			var lanes = [
@@ -1015,6 +1049,24 @@ return view.extend({
 			}
 		}
 
+		var lanesHostEl = root.querySelector('[data-zd="lanes-host"]');
+		if (lanesHostEl) {
+			lanesHostEl.addEventListener('mouseenter', function() { lanesBusy = true; });
+			lanesHostEl.addEventListener('mouseleave', function() {
+				lanesBusy = false;
+				if (lanesDirty && latestData && latestDerived)
+					renderCharts(latestData, latestDerived, true);
+			});
+			lanesHostEl.addEventListener('focusin', function() { lanesBusy = true; });
+			lanesHostEl.addEventListener('focusout', function(ev) {
+				if (!lanesHostEl.contains(ev.relatedTarget)) {
+					lanesBusy = false;
+					if (lanesDirty && latestData && latestDerived)
+						renderCharts(latestData, latestDerived, true);
+				}
+			});
+		}
+
 		var qHostEl = root.querySelector('[data-zd="quality-host"]');
 		if (qHostEl) {
 			qHostEl.addEventListener('mouseenter', function() { qualityBusy = true; });
@@ -1085,6 +1137,14 @@ return view.extend({
 			var th = data.thermal || {};
 			var pills = [];
 
+			if (data.wizard && data.wizard.installed && !data.wizard.completed) {
+				pills.push({
+					label: '快速设置向导',
+					val: '未完成 · 一键配置',
+					tone: 'warn',
+					href: L.url('admin/system/zwrt-wizard')
+				});
+			}
 			if (caps.openbox) {
 				pills.push({
 					label: 'Open-Box',
@@ -1093,15 +1153,15 @@ return view.extend({
 					href: L.url('admin/services/openbox')
 				});
 			}
-			if (fm.present) {
+			if (fm.available || fm.active) {
 				var sinrNum = (fm.sinr != null && isFinite(Number(fm.sinr))) ? Number(fm.sinr) : null;
 				var lowSinr = (sinrNum != null && sinrNum < 5);
-				var sigMetric = sinrNum != null ? (sinrNum + ' dB') : (fm.rsrp != null ? (fm.rsrp + ' dBm') : (fm.online ? '在线' : '离线'));
+				var sigMetric = sinrNum != null ? (sinrNum + ' dB') : (fm.rsrp != null ? (fm.rsrp + ' dBm') : (fm.active ? '在线' : '离线'));
 				var sig = (lowSinr ? '⚠ ' : '') + (fm.band ? (fm.band + ' · ') : '') + sigMetric;
 				pills.push({
 					label: 'FM350 5G',
 					val: sig,
-					tone: !fm.online ? 'bad' : (lowSinr ? 'bad' : 'ok'),
+					tone: !fm.active ? 'bad' : (lowSinr ? 'bad' : 'ok'),
 					href: L.url('admin/modem/fm350/overview')
 				});
 			}
@@ -1128,7 +1188,9 @@ return view.extend({
 			}
 			if (caps.ota) {
 				var ota = data.ota || {};
-				var otaBadge = ota.firmware_update ? '固件可更新' : '已是最新';
+				var otaBadge = ota.firmware_update
+					? ('固件可更新' + (ota.latest ? (' ' + ota.latest) : ''))
+					: (ota.latest ? ('最新 · ' + ota.latest) : '已是最新');
 				pills.push({
 					label: 'ZWRT OTA',
 					val: otaBadge,
@@ -1209,7 +1271,7 @@ return view.extend({
 			});
 			bindTopologyClicks();
 			renderQuickEcoStrip(data);
-			renderCharts(data, derived);
+			renderCharts(data, derived, false);
 			renderQuality(data, derived, false);
 			renderMidRight(data, derived);
 			renderInsights(data, derived, false);
@@ -1242,7 +1304,7 @@ return view.extend({
 				persistPrefs();
 				if (latestData && latestDerived) {
 					syncControlStates();
-					renderCharts(latestData, latestDerived);
+					renderCharts(latestData, latestDerived, true);
 				}
 			});
 		}
@@ -1392,8 +1454,32 @@ return view.extend({
 			});
 		}
 
+		function runPollSummary(showErr) {
+			if (pollInFlight) return Promise.resolve();
+			pollInFlight = true;
+			return callSummary().then(function(fresh) {
+				if (fresh && fresh.system) applyData(fresh);
+			}).catch(function() {
+				if (showErr) {
+					var pill = root.querySelector('[data-zd="live-pill"]');
+					if (pill) {
+						pill.classList.add('is-err');
+						var sp = pill.querySelector('span');
+						if (sp) sp.textContent = '重连中…';
+					}
+				}
+			}).then(function() {
+				pollInFlight = false;
+			});
+		}
+
 		// Visibility-aware polling (pauses while tab is hidden, refreshes immediately on return)
-		document.addEventListener('visibilitychange', function() {
+		var onVisibilityChange = function() {
+			if (!root.isConnected) {
+				if (typeof window !== 'undefined' && typeof window._zwDashViewCleanup === 'function')
+					window._zwDashViewCleanup();
+				return;
+			}
 			var pill = root.querySelector('[data-zd="live-pill"]');
 			if (document.visibilityState === 'hidden') {
 				if (pill) {
@@ -1402,18 +1488,14 @@ return view.extend({
 					if (sp) sp.textContent = '已暂停';
 				}
 			} else {
-				callSummary().then(function(fresh) {
-					if (fresh && fresh.system) applyData(fresh);
-				}).catch(function() {});
+				runPollSummary(false);
 			}
-		});
+		};
 
 		applyData(initial || {});
 		if (fromCache) {
 			/* SWR 缓存首帧秒出后，异步拉取实时遥测无缝更新 */
-			callSummary().then(function(fresh) {
-				if (fresh && fresh.system) applyData(fresh);
-			}).catch(function() {});
+			runPollSummary(false);
 		}
 
 		function clearQuickHash() {
@@ -1447,7 +1529,9 @@ return view.extend({
 		}
 
 		if (typeof window !== 'undefined') {
-			if (typeof window._zwDashQuickActionCleanup === 'function')
+			if (typeof window._zwDashViewCleanup === 'function')
+				window._zwDashViewCleanup();
+			else if (typeof window._zwDashQuickActionCleanup === 'function')
 				window._zwDashQuickActionCleanup();
 			var onCustomQuick = function(ev) {
 				var act = ev && ev.detail && ev.detail.action;
@@ -1457,12 +1541,23 @@ return view.extend({
 				if (window.location && /^#zw-/.test(window.location.hash || ''))
 					runQuickAction(window.location.hash);
 			};
-			window.addEventListener('zwrt:quick-action', onCustomQuick);
-			window.addEventListener('hashchange', onHashQuick);
-			window._zwDashQuickActionCleanup = function() {
+			var cleanedUp = false;
+			var cleanupView = function() {
+				if (cleanedUp) return;
+				cleanedUp = true;
+				document.removeEventListener('visibilitychange', onVisibilityChange);
+				window.removeEventListener('pagehide', cleanupView);
 				window.removeEventListener('zwrt:quick-action', onCustomQuick);
 				window.removeEventListener('hashchange', onHashQuick);
+				if (drawer && typeof drawer.destroy === 'function')
+					drawer.destroy();
 			};
+			document.addEventListener('visibilitychange', onVisibilityChange);
+			window.addEventListener('pagehide', cleanupView);
+			window.addEventListener('zwrt:quick-action', onCustomQuick);
+			window.addEventListener('hashchange', onHashQuick);
+			window._zwDashViewCleanup = cleanupView;
+			window._zwDashQuickActionCleanup = cleanupView;
 			if (window.location && /^#zw-/.test(window.location.hash || '')) {
 				var pendingHash = window.location.hash;
 				setTimeout(function() { runQuickAction(pendingHash); }, 120);
@@ -1470,21 +1565,17 @@ return view.extend({
 		}
 
 		poll.add(function() {
+			if (!root.isConnected) {
+				if (typeof window !== 'undefined' && typeof window._zwDashViewCleanup === 'function')
+					window._zwDashViewCleanup();
+				return Promise.resolve();
+			}
 			if (document.visibilityState === 'hidden')
 				return Promise.resolve();
 			pollTick++;
 			if (prefs.low_power && (pollTick % 2) === 1)
 				return Promise.resolve();
-			return callSummary().then(function(fresh) {
-				if (fresh && fresh.system) applyData(fresh);
-			}).catch(function() {
-				var pill = root.querySelector('[data-zd="live-pill"]');
-				if (pill) {
-					pill.classList.add('is-err');
-					var sp = pill.querySelector('span');
-					if (sp) sp.textContent = '重连中…';
-				}
-			});
+			return runPollSummary(true);
 		}, 3);
 
 		return root;

@@ -119,8 +119,6 @@ apply_restore() {
 			fi
 		done < "$SNAP_FILE"
 		rm -f "$SNAP_FILE"
-	elif [ -z "$SYSROOT" ] && [ -x /etc/init.d/led ]; then
-		/etc/init.d/led restart >/dev/null 2>&1 || true
 	else
 		local d max_b
 		for d in "$LED_DIR"/*; do
@@ -129,6 +127,10 @@ apply_restore() {
 			[ -r "$d/max_brightness" ] && max_b=$(cat "$d/max_brightness" 2>/dev/null | tr -d '\r\n')
 			[ -w "$d/brightness" ] && printf '%s' "${max_b:-1}" > "$d/brightness" 2>/dev/null || true
 		done
+	fi
+	# Always re-apply OpenWrt /etc/init.d/led to restore netdev/timer extended sysfs attributes
+	if [ -x "${SYSROOT}/etc/init.d/led" ]; then
+		"${SYSROOT}/etc/init.d/led" restart >/dev/null 2>&1 || true
 	fi
 	mkdir -p "$(dirname "$STATE_FILE")" 2>/dev/null || true
 	printf 'lit\n' > "$STATE_FILE"
@@ -143,6 +145,10 @@ sync_cron() {
 	grep -v "$CRON_TAG" "$CRON_FILE" > "$tmp" 2>/dev/null || : > "$tmp"
 	if [ "$enabled" = "1" ]; then
 		printf '%s\n' "$CRON_LINE" >> "$tmp"
+	fi
+	if cmp -s "$tmp" "$CRON_FILE" 2>/dev/null; then
+		rm -f "$tmp"
+		return 0
 	fi
 	mv -f "$tmp" "$CRON_FILE"
 	if [ -z "$SYSROOT" ] && [ -x /etc/init.d/cron ]; then
@@ -171,6 +177,9 @@ do_apply() {
 	local cur=""
 	[ -r "$STATE_FILE" ] && cur=$(cat "$STATE_FILE" 2>/dev/null | tr -d '\r\n')
 	if [ "$want_dark" = "1" ]; then
+		if [ "$cur" = "dark" ] && [ -f "$SNAP_FILE" ]; then
+			return 0
+		fi
 		apply_dark
 	elif [ "$cur" = "dark" ] || [ -f "$SNAP_FILE" ] || [ "$ov" = "on" ]; then
 		apply_restore

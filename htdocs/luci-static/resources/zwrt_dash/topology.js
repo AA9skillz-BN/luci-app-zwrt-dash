@@ -161,10 +161,14 @@ function renderTopology(container, data, derived, opts) {
 			linkTag: (fm.iface || 'eth2') + (fm.usb_speed ? (' · USB ' + (fm.usb_speed === '5000' ? '5G' : fm.usb_speed + 'M')) : '')
 		});
 	}
-	var showWan = !caps.modem || wn.up || !!wn.ipv4 || !!wn.gateway;
+	var wn6 = data.wan6 || {};
+	var showWan = !caps.modem || wn.up || !!wn.ipv4 || !!wn.gateway || !!wn6.up;
 	if (showWan) {
 		var isWanPrimary = (up.primary !== 'fm350');
 		var wanPort = (data.ports || []).filter(function(p) { return p.dev === wn.iface || p.role === 'wan'; })[0];
+		var wanMetaParts = [];
+		if (wn.dns && wn.dns.length) wanMetaParts.push('DNS ' + wn.dns[0]);
+		if (wn6.up && (wn6.prefix || wn6.ip6)) wanMetaParts.push('IPv6 ' + (wn6.prefix || wn6.ip6));
 		uplinks.push({
 			id: 'up-wan',
 			kind: 'uplink_wan',
@@ -172,8 +176,8 @@ function renderTopology(container, data, derived, opts) {
 			eyebrow: isWanPrimary ? '主上行 · 网关' : '备用上行 · WAN',
 			title: wn.gateway || wn.ipv4 || (wn.iface ? wn.iface.toUpperCase() : 'WAN'),
 			sub: wn.ipv4 ? ('IP ' + wn.ipv4 + (wn.proto ? ' · ' + wn.proto.toUpperCase() : '')) : (wn.up ? '链路已连通' : '网线未接入'),
-			meta: (wn.dns && wn.dns.length) ? ('DNS ' + wn.dns[0]) : '',
-			online: !!wn.up,
+			meta: wanMetaParts.join(' · '),
+			online: !!(wn.up || wn6.up),
 			primary: isWanPrimary,
 			rx: derived.wanRate.rx,
 			tx: derived.wanRate.tx,
