@@ -1220,6 +1220,14 @@ function readWifiAndStations(u) {
 	};
 }
 
+function isMulticastMac(mac) {
+	let first = substr(mac || '', 0, 2);
+	if (!match(first, /^[0-9a-fA-F]{2}$/))
+		return false;
+	let v = hex(first);
+	return v != null && ((v & 1) == 1);
+}
+
 function parseIp6Neighbors(raw) {
 	let macToIps = {};
 	let seen = {};
@@ -1260,14 +1268,6 @@ function parseIp6Neighbors(raw) {
 			unshift(macToIps[mac], ip6);
 	}
 	return macToIps;
-}
-
-function isMulticastMac(mac) {
-	let first = substr(mac || '', 0, 2);
-	if (!match(first, /^[0-9a-fA-F]{2}$/))
-		return false;
-	let v = hex(first);
-	return v != null && ((v & 1) == 1);
 }
 
 function readBridgeFdb(ports, prefetchedRaw) {
