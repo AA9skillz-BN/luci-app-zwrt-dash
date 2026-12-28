@@ -2881,6 +2881,35 @@ button.zd-hm-cell:focus-visible {
 .zd-radar-node {
 	cursor: pointer;
 	outline: none;
+	transition: opacity var(--zw-dur-med, 240ms) var(--zw-ease-smooth, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.zd-radar-lbl {
+	pointer-events: none;
+	transition: opacity var(--zw-dur-med, 240ms) var(--zw-ease-smooth, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.zd-radar-lbl-bg {
+	fill: var(--zd-bg-card);
+	fill-opacity: 0.88;
+	stroke: var(--zd-border);
+	stroke-width: 0.75;
+}
+
+.zd-radar-lbl-txt {
+	fill: var(--zd-text-2);
+	font-family: var(--zd-font);
+	font-size: 8.5px;
+	font-weight: 600;
+}
+
+.zd-radar-svg.has-spotlight .zd-radar-node:not(.is-spot),
+.zd-radar-svg.has-spotlight .zd-radar-lbl:not(.is-spot) {
+	opacity: 0.18;
+}
+
+.zd-radar-svg.has-spotlight .zd-radar-lbl.is-spot .zd-radar-lbl-bg {
+	stroke: var(--zd-accent);
 }
 
 .zd-radar-dot {

@@ -20,9 +20,18 @@ function niceCeiling(maxVal, unit) {
 	var display = unit === 'bytes' ? raw : raw * 8;
 	var exp = Math.pow(10, Math.floor(Math.log10(Math.max(1, display))));
 	var norm = display / exp;
-	var nice = norm <= 1.2 ? 1.2 : (norm <= 2 ? 2 : (norm <= 5 ? 5 : 10));
+	var nice = norm <= 1 ? 1 : (norm <= 1.5 ? 1.5 : (norm <= 2 ? 2 : (norm <= 2.5 ? 2.5 : (norm <= 5 ? 5 : 10))));
 	var ceilDisplay = nice * exp;
 	return unit === 'bytes' ? ceilDisplay : (ceilDisplay / 8);
+}
+
+function dampCeiling(prevCeil, targetCeil) {
+	var prev = Number(prevCeil || 0);
+	var target = Number(targetCeil || 0);
+	if (!isFinite(target) || target <= 0) return (isFinite(prev) && prev > 0) ? prev : 0;
+	if (!isFinite(prev) || prev <= 0 || target >= prev) return target;
+	if ((prev - target) / prev <= 0.04) return target;
+	return prev + (target - prev) * 0.25;
 }
 
 function buildSmoothPath(vals, w, h, maxV, padTop, padBot) {
@@ -188,41 +197,118 @@ function renderThroughputLanes(container, lanes, tsHist, opts) {
 	var unit = (opts && opts.unit) || 'bits';
 	var style = (opts && opts.chartStyle) || 'area';
 	var w = 460, h = 76;
+	var laneList = Array.isArray(lanes) ? lanes : [];
+	var sig = style + ':' + laneList.map(function(l) { return l.title || ''; }).join('|');
+
+	var existing = container._zdLanesState;
+	var ceilByKey = (existing && existing.ceilByKey) ? existing.ceilByKey : {};
 
 	var laneMeta = [];
-	var html = '<div class="zd-lanes-wrap">';
-
-	for (var i = 0; i < lanes.length; i++) {
-		var ln = lanes[i];
+	for (var i = 0; i < laneList.length; i++) {
+		var ln = laneList[i];
 		var rx = (ln.rx && ln.rx.length) ? ln.rx : [ 0, 0 ];
 		var tx = (ln.tx && ln.tx.length) ? ln.tx : [ 0, 0 ];
-		var maxV = niceCeiling(Math.max(ln.peakRx || 0, ln.peakTx || 0, ln.curRx || 0, ln.curTx || 0), unit);
+		var targetCeil = niceCeiling(Math.max(ln.peakRx || 0, ln.peakTx || 0, ln.curRx || 0, ln.curTx || 0), unit);
+		var key = ln.title || ('lane-' + i);
+		var maxV = dampCeiling(ceilByKey[key], targetCeil);
+		ceilByKey[key] = maxV;
 		var pRx = buildSmoothPath(rx, w, h, maxV, 8, 4);
 		var pTx = buildSmoothPath(tx, w, h, maxV, 8, 4);
-		var gidDl = nextId('zdLaneDl');
-		var gidUl = nextId('zdLaneUl');
-		var lastRx = pRx.pts.length ? pRx.pts[pRx.pts.length - 1] : null;
-		var lastTx = pTx.pts.length ? pTx.pts[pTx.pts.length - 1] : null;
-
 		laneMeta.push({
 			label: ln.title,
+			curRx: ln.curRx,
+			curTx: ln.curTx,
+			peakRx: ln.peakRx,
+			peakTx: ln.peakTx,
 			rx: rx,
 			tx: tx,
 			maxV: maxV,
 			pRx: pRx,
 			pTx: pTx
 		});
+	}
+
+	var totalSpanSec = tsHist && tsHist.length >= 2
+		? Math.max(15, Math.round((tsHist[tsHist.length - 1] - tsHist[0]) / 1000))
+		: 300;
+	var fmtSpan = function(sec) {
+		if (sec >= 60) return '-' + Math.round(sec / 60) + ' 分钟';
+		return '-' + Math.round(sec) + ' 秒';
+	};
+	var axisLabels = [ fmtSpan(totalSpanSec), fmtSpan(totalSpanSec * 0.6), fmtSpan(totalSpanSec * 0.3), '现在' ];
+
+	// Fast imperative path: preserve SVG & DOM identity, patch attributes & live hover crosshair
+	if (existing && existing.sig === sig && existing.laneEls.length === laneMeta.length) {
+		existing.laneMeta = laneMeta;
+		existing.tsHist = tsHist;
+		existing.unit = unit;
+		existing.ceilByKey = ceilByKey;
+
+		for (var u = 0; u < laneMeta.length; u++) {
+			var metaU = laneMeta[u];
+			var els = existing.laneEls[u];
+			if (!els) continue;
+			if (els.curRx) els.curRx.textContent = zfmt.fmtRate(metaU.curRx, unit);
+			if (els.curTx) els.curTx.textContent = zfmt.fmtRate(metaU.curTx, unit);
+			if (els.peak) els.peak.textContent = '峰值 ↓ ' + zfmt.fmtRate(metaU.peakRx, unit) + ' · ↑ ' + zfmt.fmtRate(metaU.peakTx, unit);
+			if (els.ceil) els.ceil.textContent = zfmt.fmtRate(metaU.maxV, unit);
+
+			if (style === 'bar') {
+				if (els.barsLayer) els.barsLayer.innerHTML = renderBarsSvg(metaU.rx, metaU.tx, w, h, metaU.maxV);
+			} else {
+				var lRx = metaU.pRx.pts.length ? metaU.pRx.pts[metaU.pRx.pts.length - 1] : null;
+				var lTx = metaU.pTx.pts.length ? metaU.pTx.pts[metaU.pTx.pts.length - 1] : null;
+				if (els.rxArea) els.rxArea.setAttribute('d', metaU.pRx.area || '');
+				if (els.txArea) els.txArea.setAttribute('d', metaU.pTx.area || '');
+				if (els.rxLine) els.rxLine.setAttribute('d', metaU.pRx.line || '');
+				if (els.txLine) els.txLine.setAttribute('d', metaU.pTx.line || '');
+				if (els.rxDot) {
+					if (lRx) {
+						els.rxDot.setAttribute('cx', lRx[0].toFixed(1));
+						els.rxDot.setAttribute('cy', lRx[1].toFixed(1));
+						els.rxDot.style.display = '';
+					} else {
+						els.rxDot.style.display = 'none';
+					}
+				}
+				if (els.txDot) {
+					if (lTx) {
+						els.txDot.setAttribute('cx', lTx[0].toFixed(1));
+						els.txDot.setAttribute('cy', lTx[1].toFixed(1));
+						els.txDot.style.display = '';
+					} else {
+						els.txDot.style.display = 'none';
+					}
+				}
+			}
+		}
+
+		for (var ax = 0; ax < existing.axisEls.length && ax < axisLabels.length; ax++)
+			existing.axisEls[ax].textContent = axisLabels[ax];
+
+		if (existing.hoverRatio != null && typeof existing.showHover === 'function')
+			existing.showHover(existing.hoverRatio, existing.hoverClientX, existing.hoverClientY);
+		return;
+	}
+
+	var html = '<div class="zd-lanes-wrap">';
+	for (var j = 0; j < laneMeta.length; j++) {
+		var m = laneMeta[j];
+		var gidDl = nextId('zdLaneDl');
+		var gidUl = nextId('zdLaneUl');
+		var lastRx = m.pRx.pts.length ? m.pRx.pts[m.pRx.pts.length - 1] : null;
+		var lastTx = m.pTx.pts.length ? m.pTx.pts[m.pTx.pts.length - 1] : null;
 
 		html += '' +
-			'<div class="zd-lane" data-lane-idx="' + i + '">' +
+			'<div class="zd-lane" data-lane-idx="' + j + '">' +
 			'<div class="zd-lane-stat">' +
-			'<div class="zd-lane-title">' + zfmt.escHtml(ln.title) + '</div>' +
-			'<div class="zd-lane-cur"><span class="zd-dot-dl"></span><span class="zd-arrow">↓</span> <strong>' + zfmt.escHtml(zfmt.fmtRate(ln.curRx, unit)) + '</strong></div>' +
-			'<div class="zd-lane-cur zd-lane-cur-ul"><span class="zd-dot-ul"></span><span class="zd-arrow">↑</span> <span>' + zfmt.escHtml(zfmt.fmtRate(ln.curTx, unit)) + '</span></div>' +
-			'<div class="zd-lane-peak">峰值 ↓ ' + zfmt.escHtml(zfmt.fmtRate(ln.peakRx, unit)) + ' · ↑ ' + zfmt.escHtml(zfmt.fmtRate(ln.peakTx, unit)) + '</div>' +
+			'<div class="zd-lane-title">' + zfmt.escHtml(m.label) + '</div>' +
+			'<div class="zd-lane-cur"><span class="zd-dot-dl"></span><span class="zd-arrow">↓</span> <strong data-role="cur-rx">' + zfmt.escHtml(zfmt.fmtRate(m.curRx, unit)) + '</strong></div>' +
+			'<div class="zd-lane-cur zd-lane-cur-ul"><span class="zd-dot-ul"></span><span class="zd-arrow">↑</span> <span data-role="cur-tx">' + zfmt.escHtml(zfmt.fmtRate(m.curTx, unit)) + '</span></div>' +
+			'<div class="zd-lane-peak" data-role="peak">峰值 ↓ ' + zfmt.escHtml(zfmt.fmtRate(m.peakRx, unit)) + ' · ↑ ' + zfmt.escHtml(zfmt.fmtRate(m.peakTx, unit)) + '</div>' +
 			'</div>' +
 			'<div class="zd-lane-plot">' +
-			'<span class="zd-lane-ceil">' + zfmt.escHtml(zfmt.fmtRate(maxV, unit)) + '</span>' +
+			'<span class="zd-lane-ceil">' + zfmt.escHtml(zfmt.fmtRate(m.maxV, unit)) + '</span>' +
 			'<svg class="zd-lane-svg" viewBox="0 0 ' + w + ' ' + h + '" preserveAspectRatio="none">' +
 			'<defs>' +
 			'<linearGradient id="' + gidDl + '" x1="0" y1="0" x2="0" y2="1">' +
@@ -237,14 +323,14 @@ function renderThroughputLanes(container, lanes, tsHist, opts) {
 			'<line x1="0" y1="' + (h * 0.5).toFixed(1) + '" x2="' + w + '" y2="' + (h * 0.5).toFixed(1) + '" stroke="var(--zd-border)" stroke-dasharray="3 4"/>' +
 			'<line x1="0" y1="' + (h - 2) + '" x2="' + w + '" y2="' + (h - 2) + '" stroke="var(--zd-border)"/>' +
 			(style === 'bar'
-				? renderBarsSvg(rx, tx, w, h, maxV)
+				? ('<g data-role="bars-layer">' + renderBarsSvg(m.rx, m.tx, w, h, m.maxV) + '</g>')
 				: (
-					(pRx.area ? '<path d="' + pRx.area + '" fill="url(#' + gidDl + ')"/>' : '') +
-					(pTx.area ? '<path d="' + pTx.area + '" fill="url(#' + gidUl + ')"/>' : '') +
-					(pTx.line ? '<path d="' + pTx.line + '" fill="none" stroke="var(--zd-ul)" stroke-width="1.65" stroke-linecap="round"/>' : '') +
-					(pRx.line ? '<path d="' + pRx.line + '" fill="none" stroke="var(--zd-dl)" stroke-width="2.1" stroke-linecap="round"/>' : '') +
-					(lastTx ? '<circle cx="' + lastTx[0].toFixed(1) + '" cy="' + lastTx[1].toFixed(1) + '" r="2.7" fill="var(--zd-ul)"/>' : '') +
-					(lastRx ? '<circle cx="' + lastRx[0].toFixed(1) + '" cy="' + lastRx[1].toFixed(1) + '" r="3.2" fill="var(--zd-dl)"/>' : '')
+					'<path data-role="rx-area" d="' + (m.pRx.area || '') + '" fill="url(#' + gidDl + ')"/>' +
+					'<path data-role="tx-area" d="' + (m.pTx.area || '') + '" fill="url(#' + gidUl + ')"/>' +
+					'<path data-role="tx-line" d="' + (m.pTx.line || '') + '" fill="none" stroke="var(--zd-ul)" stroke-width="1.65" stroke-linecap="round"/>' +
+					'<path data-role="rx-line" d="' + (m.pRx.line || '') + '" fill="none" stroke="var(--zd-dl)" stroke-width="2.1" stroke-linecap="round"/>' +
+					'<circle data-role="tx-dot" cx="' + (lastTx ? lastTx[0].toFixed(1) : '0') + '" cy="' + (lastTx ? lastTx[1].toFixed(1) : '0') + '" r="2.7" fill="var(--zd-ul)"' + (lastTx ? '' : ' style="display:none"') + '/>' +
+					'<circle data-role="rx-dot" cx="' + (lastRx ? lastRx[0].toFixed(1) : '0') + '" cy="' + (lastRx ? lastRx[1].toFixed(1) : '0') + '" r="3.2" fill="var(--zd-dl)"' + (lastRx ? '' : ' style="display:none"') + '/>'
 				)) +
 			'<line class="zd-xhair-line" x1="0" y1="0" x2="0" y2="' + h + '" style="display:none"/>' +
 			'<circle class="zd-xhair-dl" cx="0" cy="0" r="3.8" style="display:none"/>' +
@@ -254,81 +340,110 @@ function renderThroughputLanes(container, lanes, tsHist, opts) {
 			'</div>';
 	}
 
-	var totalSpanSec = tsHist && tsHist.length >= 2
-		? Math.max(15, Math.round((tsHist[tsHist.length - 1] - tsHist[0]) / 1000))
-		: 300;
-	var fmtSpan = function(sec) {
-		if (sec >= 60) return '-' + Math.round(sec / 60) + ' 分钟';
-		return '-' + Math.round(sec) + ' 秒';
-	};
 	html += '' +
 		'<div class="zd-lane-axis">' +
-		'<span>' + fmtSpan(totalSpanSec) + '</span>' +
-		'<span>' + fmtSpan(totalSpanSec * 0.6) + '</span>' +
-		'<span>' + fmtSpan(totalSpanSec * 0.3) + '</span>' +
-		'<span>现在</span>' +
+		'<span>' + axisLabels[0] + '</span>' +
+		'<span>' + axisLabels[1] + '</span>' +
+		'<span>' + axisLabels[2] + '</span>' +
+		'<span>' + axisLabels[3] + '</span>' +
 		'</div>' +
 		'<div class="zd-chart-tip" style="display:none"></div>' +
 		'</div>';
 
 	container.innerHTML = html;
 
-	// Bind synchronized crosshair hover across all lanes
 	var wrap = container.querySelector('.zd-lanes-wrap');
 	var tip = container.querySelector('.zd-chart-tip');
+	var laneNodes = container.querySelectorAll('.zd-lane');
 	var plots = container.querySelectorAll('.zd-lane-plot');
+	var axisEls = container.querySelectorAll('.zd-lane-axis > span');
+
+	var laneEls = [];
+	for (var k = 0; k < laneNodes.length; k++) {
+		var lnNode = laneNodes[k];
+		var plNode = plots[k] || lnNode.querySelector('.zd-lane-plot');
+		laneEls.push({
+			curRx: lnNode.querySelector('[data-role="cur-rx"]'),
+			curTx: lnNode.querySelector('[data-role="cur-tx"]'),
+			peak: lnNode.querySelector('[data-role="peak"]'),
+			ceil: plNode ? plNode.querySelector('.zd-lane-ceil') : null,
+			rxArea: plNode ? plNode.querySelector('[data-role="rx-area"]') : null,
+			txArea: plNode ? plNode.querySelector('[data-role="tx-area"]') : null,
+			rxLine: plNode ? plNode.querySelector('[data-role="rx-line"]') : null,
+			txLine: plNode ? plNode.querySelector('[data-role="tx-line"]') : null,
+			rxDot: plNode ? plNode.querySelector('[data-role="rx-dot"]') : null,
+			txDot: plNode ? plNode.querySelector('[data-role="tx-dot"]') : null,
+			barsLayer: plNode ? plNode.querySelector('[data-role="bars-layer"]') : null,
+			xLine: plNode ? plNode.querySelector('.zd-xhair-line') : null,
+			xDl: plNode ? plNode.querySelector('.zd-xhair-dl') : null,
+			xUl: plNode ? plNode.querySelector('.zd-xhair-ul') : null
+		});
+	}
+
+	var state = {
+		sig: sig,
+		ceilByKey: ceilByKey,
+		laneEls: laneEls,
+		axisEls: axisEls,
+		laneMeta: laneMeta,
+		tsHist: tsHist,
+		unit: unit,
+		hoverRatio: null,
+		hoverClientX: 0,
+		hoverClientY: 0,
+		showHover: null
+	};
 
 	function clearHover() {
+		state.hoverRatio = null;
 		if (tip) tip.style.display = 'none';
-		for (var p = 0; p < plots.length; p++) {
-			var line = plots[p].querySelector('.zd-xhair-line');
-			var cDl = plots[p].querySelector('.zd-xhair-dl');
-			var cUl = plots[p].querySelector('.zd-xhair-ul');
-			if (line) line.style.display = 'none';
-			if (cDl) cDl.style.display = 'none';
-			if (cUl) cUl.style.display = 'none';
+		for (var p = 0; p < laneEls.length; p++) {
+			if (laneEls[p].xLine) laneEls[p].xLine.style.display = 'none';
+			if (laneEls[p].xDl) laneEls[p].xDl.style.display = 'none';
+			if (laneEls[p].xUl) laneEls[p].xUl.style.display = 'none';
 		}
 	}
 
 	function showHover(ratio, clientX, clientY) {
-		var sampleCount = laneMeta.length ? laneMeta[0].rx.length : 0;
+		var curMeta = state.laneMeta;
+		var curTs = state.tsHist;
+		var curUnit = state.unit;
+		var sampleCount = curMeta.length ? curMeta[0].rx.length : 0;
 		if (sampleCount < 2) return;
 		var idx = Math.max(0, Math.min(sampleCount - 1, Math.round(ratio * (sampleCount - 1))));
 		var xPos = (idx / (sampleCount - 1)) * w;
 		var lines = [];
-		var ts = (tsHist && tsHist[idx]) ? zfmt.fmtClock(tsHist[idx]) : '';
+		var ts = (curTs && curTs[idx]) ? zfmt.fmtClock(curTs[idx]) : '';
 		if (ts) lines.push('<div class="zd-tip-ts">' + zfmt.escHtml(ts) + '</div>');
 
-		for (var p = 0; p < plots.length; p++) {
-			var meta = laneMeta[p];
-			if (!meta) continue;
-			var line = plots[p].querySelector('.zd-xhair-line');
-			var cDl = plots[p].querySelector('.zd-xhair-dl');
-			var cUl = plots[p].querySelector('.zd-xhair-ul');
+		for (var p = 0; p < laneEls.length; p++) {
+			var meta = curMeta[p];
+			var els = laneEls[p];
+			if (!meta || !els) continue;
 			var rxV = meta.rx[idx] != null ? meta.rx[idx] : 0;
 			var txV = meta.tx[idx] != null ? meta.tx[idx] : 0;
 			var ptRx = meta.pRx.pts[idx];
 			var ptTx = meta.pTx.pts[idx];
-			if (line) {
-				line.setAttribute('x1', xPos.toFixed(1));
-				line.setAttribute('x2', xPos.toFixed(1));
-				line.style.display = '';
+			if (els.xLine) {
+				els.xLine.setAttribute('x1', xPos.toFixed(1));
+				els.xLine.setAttribute('x2', xPos.toFixed(1));
+				els.xLine.style.display = '';
 			}
-			if (cDl && ptRx) {
-				cDl.setAttribute('cx', ptRx[0].toFixed(1));
-				cDl.setAttribute('cy', ptRx[1].toFixed(1));
-				cDl.style.display = '';
+			if (els.xDl && ptRx) {
+				els.xDl.setAttribute('cx', ptRx[0].toFixed(1));
+				els.xDl.setAttribute('cy', ptRx[1].toFixed(1));
+				els.xDl.style.display = '';
 			}
-			if (cUl && ptTx) {
-				cUl.setAttribute('cx', ptTx[0].toFixed(1));
-				cUl.setAttribute('cy', ptTx[1].toFixed(1));
-				cUl.style.display = '';
+			if (els.xUl && ptTx) {
+				els.xUl.setAttribute('cx', ptTx[0].toFixed(1));
+				els.xUl.setAttribute('cy', ptTx[1].toFixed(1));
+				els.xUl.style.display = '';
 			}
 			lines.push(
 				'<div class="zd-tip-row">' +
 				'<span class="zd-tip-name">' + zfmt.escHtml(meta.label) + '</span>' +
-				'<span class="zd-tip-dl">↓ ' + zfmt.escHtml(zfmt.fmtRate(rxV, unit)) + '</span>' +
-				'<span class="zd-tip-ul">↑ ' + zfmt.escHtml(zfmt.fmtRate(txV, unit)) + '</span>' +
+				'<span class="zd-tip-dl">↓ ' + zfmt.escHtml(zfmt.fmtRate(rxV, curUnit)) + '</span>' +
+				'<span class="zd-tip-ul">↑ ' + zfmt.escHtml(zfmt.fmtRate(txV, curUnit)) + '</span>' +
 				'</div>'
 			);
 		}
@@ -344,15 +459,21 @@ function renderThroughputLanes(container, lanes, tsHist, opts) {
 		}
 	}
 
+	state.showHover = showHover;
 	for (var p = 0; p < plots.length; p++) {
 		plots[p].addEventListener('mousemove', function(ev) {
 			var rect = this.getBoundingClientRect();
-			if (rect.width <= 0) return;
+			if (!rect || rect.width <= 0) return;
 			var ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+			state.hoverRatio = ratio;
+			state.hoverClientX = ev.clientX;
+			state.hoverClientY = ev.clientY;
 			showHover(ratio, ev.clientX, ev.clientY);
 		});
 		plots[p].addEventListener('mouseleave', clearHover);
 	}
+
+	container._zdLanesState = state;
 }
 
 /* ==================== v2.7.0 Wi-Fi Polar Signal Radar ==================== */
@@ -475,6 +596,132 @@ function computeRadarLayout(clients, opts) {
 	return { nodes: nodes, counts: counts };
 }
 
+function truncateLabel(name, maxUnits) {
+	var s = String(name || '').trim();
+	if (!s) return '';
+	var out = '';
+	var units = 0;
+	for (var i = 0; i < s.length; i++) {
+		var code = s.charCodeAt(i);
+		var w = code > 127 ? 1.6 : 1;
+		if (units + w > maxUnits)
+			return out + '…';
+		out += s.charAt(i);
+		units += w;
+	}
+	return out;
+}
+
+function estimateLabelWidth(text) {
+	var units = 0;
+	for (var i = 0; i < text.length; i++)
+		units += text.charCodeAt(i) > 127 ? 8.6 : 5.4;
+	return Math.round(Math.min(82, Math.max(24, units + 8)) * 10) / 10;
+}
+
+function layoutRadarLabels(nodes, opts) {
+	var o = opts || {};
+	var maxLabels = (o.maxLabels != null && o.maxLabels > 0) ? Number(o.maxLabels) : 8;
+	var minX = 4, maxX = 316, minY = 6, maxY = 254;
+	var apR = 24.5;
+	var lblH = 14;
+	var pad = 2;
+
+	var list = Array.isArray(nodes) ? nodes.slice() : [];
+	if (!list.length) return [];
+
+	// Phase 1: prioritize weak clients, then highest live rate, then weaker signal, then MAC
+	list.sort(function(a, b) {
+		if (!!a.weak !== !!b.weak) return a.weak ? -1 : 1;
+		var ra = Number((a.client && a.client._rateTotal) || 0);
+		var rb = Number((b.client && b.client._rateTotal) || 0);
+		if (ra !== rb) return rb - ra;
+		if (a.signal !== b.signal) return a.signal - b.signal;
+		return a.mac < b.mac ? -1 : (a.mac > b.mac ? 1 : 0);
+	});
+
+	var placed = [];
+	var placedBoxes = [];
+
+	function boxesOverlap(a, b) {
+		return !(a.x2 + pad <= b.x1 || b.x2 + pad <= a.x1 || a.y2 + pad <= b.y1 || b.y2 + pad <= a.y1);
+	}
+
+	function hitsAp(box) {
+		var cx = Math.max(box.x1, Math.min(RADAR_CX, box.x2));
+		var cy = Math.max(box.y1, Math.min(RADAR_CY, box.y2));
+		var dx = cx - RADAR_CX;
+		var dy = cy - RADAR_CY;
+		return Math.sqrt(dx * dx + dy * dy) < apR;
+	}
+
+	function isValidBox(box) {
+		if (box.x1 < minX || box.x2 > maxX || box.y1 < minY || box.y2 > maxY)
+			return false;
+		if (hitsAp(box))
+			return false;
+		for (var i = 0; i < placedBoxes.length; i++) {
+			if (boxesOverlap(box, placedBoxes[i]))
+				return false;
+		}
+		return true;
+	}
+
+	// Phase 2: greedy 8-direction candidate AABB placement
+	for (var i = 0; i < list.length && placed.length < maxLabels; i++) {
+		var n = list[i];
+		var cl = n.client || {};
+		var rawName = (cl._id && cl._id.name) || cl.alias || cl.dhcp_name || n.mac || '终端';
+		var text = truncateLabel(rawName, 10);
+		if (!text) continue;
+		var w = estimateLabelWidth(text);
+		var hw = w * 0.5;
+		var hh = lblH * 0.5;
+
+		var rdx = n.x - RADAR_CX;
+		var rdy = n.y - RADAR_CY;
+		var rlen = Math.sqrt(rdx * rdx + rdy * rdy) || 1;
+		var ux = rdx / rlen;
+		var uy = rdy / rlen;
+
+		var candidates = [
+			{ cx: n.x, cy: n.y - 14 },
+			{ cx: n.x + hw + 9, cy: n.y - 9 },
+			{ cx: n.x + hw + 10, cy: n.y },
+			{ cx: n.x, cy: n.y + 15 },
+			{ cx: n.x - hw - 9, cy: n.y + 9 },
+			{ cx: n.x - hw - 10, cy: n.y },
+			{ cx: n.x + ux * (hw + 12), cy: n.y + uy * 16 },
+			{ cx: n.x + ux * (hw + 16), cy: n.y + uy * 26 }
+		];
+
+		for (var c = 0; c < candidates.length; c++) {
+			var cx = Math.round(candidates[c].cx * 10) / 10;
+			var cy = Math.round(candidates[c].cy * 10) / 10;
+			var box = {
+				x1: Math.round((cx - hw) * 10) / 10,
+				y1: Math.round((cy - hh) * 10) / 10,
+				x2: Math.round((cx + hw) * 10) / 10,
+				y2: Math.round((cy + hh) * 10) / 10
+			};
+			if (isValidBox(box)) {
+				placedBoxes.push(box);
+				placed.push({
+					mac: n.mac,
+					text: text,
+					x: cx,
+					y: cy,
+					box: box,
+					anchor: 'middle'
+				});
+				break;
+			}
+		}
+	}
+
+	return placed;
+}
+
 function renderWifiRadar(container, clients, radios, opts) {
 	if (!container) return;
 	var o = opts || {};
@@ -499,6 +746,7 @@ function renderWifiRadar(container, clients, radios, opts) {
 	var layout = computeRadarLayout(clients, { bandFilter: bandFilter, activeBands: activeBands });
 	var nodes = layout.nodes;
 	var counts = layout.counts;
+	var labels = layoutRadarLabels(nodes, { maxLabels: 8 });
 
 	var pillsHtml = '<button type="button" class="zd-radar-pill' + (bandFilter === 'all' ? ' is-active' : '') + '" data-rband="all">全部</button>';
 	for (var b = 0; b < activeBands.length; b++) {
@@ -507,8 +755,10 @@ function renderWifiRadar(container, clients, radios, opts) {
 	}
 
 	var nodesSvg = '';
+	var idxByMac = {};
 	for (var i = 0; i < nodes.length; i++) {
 		var n = nodes[i];
+		idxByMac[n.mac] = i;
 		var c = n.client;
 		var name = (c._id && c._id.name) || c.alias || c.dhcp_name || c.mac || '终端';
 		var bandTxt = c.band || bandLabels[n.bandKey] || n.bandKey;
@@ -520,6 +770,17 @@ function renderWifiRadar(container, clients, radios, opts) {
 			(n.weak ? '<circle class="zd-radar-warn-ring" cx="' + n.x + '" cy="' + n.y + '" r="9.5" fill="none" stroke="var(--zd-warn)" stroke-width="1.4" stroke-dasharray="3 2"/>' : '') +
 			'<circle class="zd-radar-hit" cx="' + n.x + '" cy="' + n.y + '" r="11" fill="transparent"/>' +
 			'<circle class="zd-radar-dot" cx="' + n.x + '" cy="' + n.y + '" r="5.2"/>' +
+			'</g>';
+	}
+
+	var labelsSvg = '';
+	for (var li = 0; li < labels.length; li++) {
+		var lb = labels[li];
+		var bw = (lb.box.x2 - lb.box.x1).toFixed(1);
+		var bh = (lb.box.y2 - lb.box.y1).toFixed(1);
+		labelsSvg += '<g class="zd-radar-lbl" data-mac="' + zfmt.escHtml(lb.mac) + '" aria-hidden="true">' +
+			'<rect class="zd-radar-lbl-bg" x="' + lb.box.x1.toFixed(1) + '" y="' + lb.box.y1.toFixed(1) + '" width="' + bw + '" height="' + bh + '" rx="4"/>' +
+			'<text class="zd-radar-lbl-txt" x="' + lb.x.toFixed(1) + '" y="' + (lb.y + 3).toFixed(1) + '" text-anchor="' + lb.anchor + '">' + zfmt.escHtml(lb.text) + '</text>' +
 			'</g>';
 	}
 
@@ -555,6 +816,7 @@ function renderWifiRadar(container, clients, radios, opts) {
 		'<circle class="zd-radar-ap" cx="160" cy="130" r="4"/>' +
 		'<text class="zd-radar-ap-lbl" x="160" y="147" text-anchor="middle">AP</text>' +
 		nodesSvg +
+		labelsSvg +
 		'</svg>' +
 		emptyOverlay +
 		'</div>' +
@@ -566,7 +828,10 @@ function renderWifiRadar(container, clients, radios, opts) {
 		'</div>' +
 		'</div>';
 
+	var svg = container.querySelector('.zd-radar-svg');
 	var hud = container.querySelector('[data-zd="radar-hud"]');
+	var nodeEls = container.querySelectorAll('.zd-radar-node');
+	var lblEls = container.querySelectorAll('.zd-radar-lbl');
 
 	function showNodeHud(idx) {
 		var item = nodes[idx];
@@ -585,8 +850,32 @@ function renderWifiRadar(container, clients, radios, opts) {
 			zfmt.escHtml(bd + ssid + ' · ' + item.signal + ' dBm' + nego + rate + score) + '</span>';
 	}
 
-	function resetHud() {
+	function clearSpotlight() {
+		container._zdRadarHoverMac = null;
+		if (svg && svg.classList) svg.classList.remove('has-spotlight');
+		for (var i = 0; i < nodeEls.length; i++)
+			if (nodeEls[i].classList) nodeEls[i].classList.remove('is-spot');
+		for (var j = 0; j < lblEls.length; j++)
+			if (lblEls[j].classList) lblEls[j].classList.remove('is-spot');
 		if (hud) hud.textContent = defaultHud;
+	}
+
+	function applyRadarSpotlight(mac) {
+		if (!mac || idxByMac[mac] == null) {
+			clearSpotlight();
+			return;
+		}
+		container._zdRadarHoverMac = mac;
+		if (svg && svg.classList) svg.classList.add('has-spotlight');
+		for (var i = 0; i < nodeEls.length; i++) {
+			var nMac = nodeEls[i].getAttribute('data-mac');
+			if (nodeEls[i].classList) nodeEls[i].classList.toggle('is-spot', nMac === mac);
+		}
+		for (var j = 0; j < lblEls.length; j++) {
+			var lMac = lblEls[j].getAttribute('data-mac');
+			if (lblEls[j].classList) lblEls[j].classList.toggle('is-spot', lMac === mac);
+		}
+		showNodeHud(idxByMac[mac]);
 	}
 
 	var pillEls = container.querySelectorAll('.zd-radar-pill');
@@ -598,16 +887,15 @@ function renderWifiRadar(container, clients, radios, opts) {
 		});
 	}
 
-	var nodeEls = container.querySelectorAll('.zd-radar-node');
 	for (var ni = 0; ni < nodeEls.length; ni++) {
 		nodeEls[ni].addEventListener('mouseenter', function() {
-			showNodeHud(Number(this.getAttribute('data-idx')));
+			applyRadarSpotlight(this.getAttribute('data-mac'));
 		});
 		nodeEls[ni].addEventListener('focus', function() {
-			showNodeHud(Number(this.getAttribute('data-idx')));
+			applyRadarSpotlight(this.getAttribute('data-mac'));
 		});
-		nodeEls[ni].addEventListener('mouseleave', resetHud);
-		nodeEls[ni].addEventListener('blur', resetHud);
+		nodeEls[ni].addEventListener('mouseleave', clearSpotlight);
+		nodeEls[ni].addEventListener('blur', clearSpotlight);
 		nodeEls[ni].addEventListener('click', function() {
 			var mac = this.getAttribute('data-mac');
 			if (mac && typeof o.onSelectClient === 'function')
@@ -622,6 +910,10 @@ function renderWifiRadar(container, clients, radios, opts) {
 			}
 		});
 	}
+
+	// Preserve active hover spotlight & HUD across 3s polls, or clear cleanly if MAC disconnected
+	if (container._zdRadarHoverMac)
+		applyRadarSpotlight(container._zdRadarHoverMac);
 }
 
 /* ==================== v2.7.0 5-Minute Network Quality Heatmap Strip ==================== */
@@ -851,8 +1143,14 @@ function renderConntrackInsights(container, conntrack, clients, opts) {
 	}
 }
 
+function destroyCharts(lanesHost, radarHost) {
+	if (lanesHost) lanesHost._zdLanesState = null;
+	if (radarHost) radarHost._zdRadarHoverMac = null;
+}
+
 return baseclass.extend({
 	niceCeiling: niceCeiling,
+	dampCeiling: dampCeiling,
 	buildSmoothPath: buildSmoothPath,
 	renderKpiSparkline: renderKpiSparkline,
 	renderMiniRateSparkline: renderMiniRateSparkline,
@@ -860,7 +1158,9 @@ return baseclass.extend({
 	renderSpectrumBar: renderSpectrumBar,
 	renderThroughputLanes: renderThroughputLanes,
 	computeRadarLayout: computeRadarLayout,
+	layoutRadarLabels: layoutRadarLabels,
 	renderWifiRadar: renderWifiRadar,
 	renderQualityHeatmap: renderQualityHeatmap,
-	renderConntrackInsights: renderConntrackInsights
+	renderConntrackInsights: renderConntrackInsights,
+	destroyCharts: destroyCharts
 });

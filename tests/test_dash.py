@@ -1091,6 +1091,307 @@ console.log('TOPO_CANVAS_OK');
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         self.assertIn("TOPO_CANVAS_OK", res.stdout)
 
+    @unittest.skipUnless(NODE, "node runtime required")
+    def test_charts_imperative_svg_damping_and_radar_labels_in_node(self):
+        css = (ROOT / "htdocs/luci-static/resources/view/zwrt-dash/overview.css").read_text(encoding="utf-8")
+        for tok in (".zd-radar-svg.has-spotlight", ".zd-radar-lbl"):
+            self.assertIn(tok, css, f"overview.css missing {tok}")
+        self.assertNotIn("backdrop-filter", re.sub(r"/\*[\s\S]*?\*/", "", css))
+
+        script = r"""
+const fs = require('fs');
+const assert = require('assert');
+const fmtSrc = fs.readFileSync(__FMT_JS__, 'utf8').replace(/^'require .*';$/gm, '');
+const chartsSrc = fs.readFileSync(__CHARTS_JS__, 'utf8').replace(/^'require .*';$/gm, '');
+const baseclass = { extend: (o) => o };
+const zfmt = new Function('baseclass', fmtSrc)(baseclass);
+const zcharts = new Function('baseclass', 'zfmt', chartsSrc)(baseclass, zfmt);
+
+// 1. niceCeiling 2.5 step & dampCeiling hysteresis
+assert.strictEqual(typeof zcharts.dampCeiling, 'function');
+assert.strictEqual(typeof zcharts.layoutRadarLabels, 'function');
+assert.strictEqual(typeof zcharts.destroyCharts, 'function');
+
+assert.strictEqual(zcharts.niceCeiling(2.0 * 1e6 / 8, 'bits'), 2.5 * 1e6 / 8, '2.0 Mbps * 1.18 = 2.36 Mbps should snap to 2.5 Mbps');
+assert.strictEqual(zcharts.niceCeiling(2.6 * 1e6 / 8, 'bits'), 5.0 * 1e6 / 8, '2.6 Mbps * 1.18 = 3.07 Mbps should snap to 5 Mbps');
+
+assert.strictEqual(zcharts.dampCeiling(1000, 5000), 5000, 'spike rise must be immediate');
+assert.strictEqual(zcharts.dampCeiling(5000, 1000), 4000, 'decay must blend 25% toward target');
+assert.strictEqual(zcharts.dampCeiling(1030, 1000), 1000, 'within 4% snaps directly to target');
+assert.strictEqual(zcharts.dampCeiling(0, 2500), 2500);
+
+// 2. layoutRadarLabels RF-4 (18 clustered clients + 2 weak) & RF-5 (XSS)
+{
+	const clients = [];
+	for (let i = 0; i < 16; i++) {
+		clients.push({
+			type: 'wifi',
+			mac: 'aa:bb:cc:dd:00:' + String(i).padStart(2, '0'),
+			band_key: '5g',
+			band: '5 GHz',
+			signal_dbm: -62,
+			_rateTotal: (i + 1) * 50000,
+			_id: { name: i === 0 ? '<script>alert(1)</script>' : ('ClusterDev-' + i) }
+		});
+	}
+	clients.push({
+		type: 'wifi', mac: 'aa:bb:cc:dd:ff:01', band_key: '2g', band: '2.4 GHz',
+		signal_dbm: -80, _rateTotal: 1000, _id: { name: 'WeakCornerA' }
+	});
+	clients.push({
+		type: 'wifi', mac: 'aa:bb:cc:dd:ff:02', band_key: '5g', band: '5 GHz',
+		signal_dbm: -82, _rateTotal: 2000, _id: { name: 'WeakCornerB' }
+	});
+	const lay = zcharts.computeRadarLayout(clients, { bandFilter: 'all', activeBands: ['5g', '2g'] });
+	const labels = zcharts.layoutRadarLabels(lay.nodes, { maxLabels: 8 });
+	assert.ok(labels.length >= 2 && labels.length <= 8, 'placed label count in [2, 8], got ' + labels.length);
+	const placedMacs = labels.map((l) => l.mac);
+	assert.ok(placedMacs.includes('aa:bb:cc:dd:ff:01') || placedMacs.includes('aa:bb:cc:dd:ff:02'), 'weak clients prioritized');
+
+	// Verify strict bounds, AP circle exclusion, and zero pairwise AABB overlap
+	for (let i = 0; i < labels.length; i++) {
+		const b = labels[i].box;
+		assert.ok(b.x1 >= 3.9 && b.x2 <= 316.1 && b.y1 >= 5.9 && b.y2 <= 254.1, 'label out of bounds: ' + JSON.stringify(b));
+		const cx = Math.max(b.x1, Math.min(160, b.x2));
+		const cy = Math.max(b.y1, Math.min(130, b.y2));
+		assert.ok(Math.hypot(cx - 160, cy - 130) >= 23.5, 'label overlaps center AP zone: ' + JSON.stringify(b));
+		for (let j = i + 1; j < labels.length; j++) {
+			const o = labels[j].box;
+			const overlap = !(b.x2 <= o.x1 || o.x2 <= b.x1 || b.y2 <= o.y1 || o.y2 <= b.y1);
+			assert.strictEqual(overlap, false, 'pairwise label overlap: ' + JSON.stringify([b, o]));
+		}
+	}
+}
+
+// 3. Imperative SVG renderThroughputLanes (DOM identity + live hover preservation + area<->bar switch)
+function makeMiniEl(tag, attrs) {
+	const classes = new Set();
+	const listeners = {};
+	const attrMap = Object.assign({}, attrs || {});
+	const el = {
+		tagName: String(tag || 'DIV').toUpperCase(),
+		style: { display: '', left: '', top: '' },
+		_attrs: attrMap,
+		_listeners: listeners,
+		_html: '',
+		_text: '',
+		_setAttrCalls: 0,
+		classList: {
+			add(...cs) { cs.forEach((c) => c && classes.add(c)); },
+			remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+			contains(c) { return classes.has(c); },
+			toggle(c, f) { if (f === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); } else if (f) classes.add(c); else classes.delete(c); }
+		},
+		getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrMap, k) ? attrMap[k] : null; },
+		setAttribute(k, v) { attrMap[k] = String(v); el._setAttrCalls++; },
+		getBoundingClientRect() { return { left: 0, top: 0, width: 460, height: 76 }; },
+		addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+		removeEventListener(ev, fn) { listeners[ev] = (listeners[ev] || []).filter((f) => f !== fn); },
+		_fire(ev, payload) { (listeners[ev] || []).slice().forEach((fn) => fn.call(el, payload || {})); },
+		get textContent() { return el._text; },
+		set textContent(v) { el._text = String(v == null ? '' : v); },
+		get innerHTML() { return el._html; },
+		set innerHTML(v) { el._html = String(v == null ? '' : v); }
+	};
+	return el;
+}
+
+{
+	let rebuilds = 0;
+	let wrapEl = null;
+	let tipEl = null;
+	let axisEls = [];
+	let laneObjs = [];
+
+	const lanesHost = {
+		_html: '',
+		get innerHTML() { return this._html; },
+		set innerHTML(v) {
+			rebuilds++;
+			this._html = String(v || '');
+			wrapEl = makeMiniEl('DIV');
+			tipEl = makeMiniEl('DIV');
+			axisEls = [makeMiniEl('SPAN'), makeMiniEl('SPAN'), makeMiniEl('SPAN'), makeMiniEl('SPAN')];
+			laneObjs = [];
+			const laneMatches = this._html.match(/data-lane-idx="\d+"/g) || [];
+			for (let i = 0; i < laneMatches.length; i++) {
+				const lane = makeMiniEl('DIV', { 'data-lane-idx': String(i) });
+				const plot = makeMiniEl('DIV');
+				const svg = makeMiniEl('SVG');
+				const rxArea = makeMiniEl('PATH', { 'data-role': 'rx-area' });
+				const txArea = makeMiniEl('PATH', { 'data-role': 'tx-area' });
+				const rxLine = makeMiniEl('PATH', { 'data-role': 'rx-line' });
+				const txLine = makeMiniEl('PATH', { 'data-role': 'tx-line' });
+				const rxDot = makeMiniEl('CIRCLE', { 'data-role': 'rx-dot' });
+				const txDot = makeMiniEl('CIRCLE', { 'data-role': 'tx-dot' });
+				const barsLayer = makeMiniEl('G', { 'data-role': 'bars-layer' });
+				const xLine = makeMiniEl('LINE');
+				const xDl = makeMiniEl('CIRCLE');
+				const xUl = makeMiniEl('CIRCLE');
+				const curRx = makeMiniEl('STRONG');
+				const curTx = makeMiniEl('SPAN');
+				const peak = makeMiniEl('DIV');
+				const ceil = makeMiniEl('SPAN');
+				plot.querySelector = (sel) => {
+					if (sel === '.zd-lane-svg') return svg;
+					if (sel === '.zd-lane-ceil') return ceil;
+					if (sel === '[data-role="rx-area"]') return rxArea;
+					if (sel === '[data-role="tx-area"]') return txArea;
+					if (sel === '[data-role="rx-line"]') return rxLine;
+					if (sel === '[data-role="tx-line"]') return txLine;
+					if (sel === '[data-role="rx-dot"]') return rxDot;
+					if (sel === '[data-role="tx-dot"]') return txDot;
+					if (sel === '[data-role="bars-layer"]') return barsLayer;
+					if (sel === '.zd-xhair-line') return xLine;
+					if (sel === '.zd-xhair-dl') return xDl;
+					if (sel === '.zd-xhair-ul') return xUl;
+					return null;
+				};
+				lane.querySelector = (sel) => {
+					if (sel === '.zd-lane-plot') return plot;
+					if (sel === '[data-role="cur-rx"]') return curRx;
+					if (sel === '[data-role="cur-tx"]') return curTx;
+					if (sel === '[data-role="peak"]') return peak;
+					return plot.querySelector(sel);
+				};
+				laneObjs.push({ lane, plot, svg, rxLine, curRx, ceil });
+			}
+		},
+		querySelector(sel) {
+			if (sel === '.zd-lanes-wrap') return wrapEl;
+			if (sel === '.zd-chart-tip') return tipEl;
+			return null;
+		},
+		querySelectorAll(sel) {
+			if (sel === '.zd-lane') return laneObjs.map((x) => x.lane);
+			if (sel === '.zd-lane-plot') return laneObjs.map((x) => x.plot);
+			if (sel === '.zd-lane-axis > span') return axisEls;
+			return [];
+		}
+	};
+
+	const lanes1 = [{ title: 'WAN (eth1)', curRx: 200000, curTx: 50000, peakRx: 200000, peakTx: 50000, rx: [100000, 150000, 200000], tx: [20000, 30000, 50000] }];
+	const ts1 = [1700000000000, 1700000003000, 1700000006000];
+	zcharts.renderThroughputLanes(lanesHost, lanes1, ts1, { unit: 'bits', chartStyle: 'area' });
+	assert.strictEqual(rebuilds, 1);
+	const svg1 = laneObjs[0].svg;
+	const rxLine1 = laneObjs[0].rxLine;
+
+	// Activate hover crosshair at ratio ~0.5
+	laneObjs[0].plot._fire('mousemove', { clientX: 230, clientY: 30 });
+	assert.strictEqual(tipEl.style.display, 'block');
+	const tipBefore = tipEl.innerHTML;
+
+	// Second tick with higher rate: MUST update imperatively (no innerHTML rebuild) AND refresh active hover tip
+	const lanes2 = [{ title: 'WAN (eth1)', curRx: 900000, curTx: 120000, peakRx: 900000, peakTx: 120000, rx: [150000, 600000, 900000], tx: [30000, 80000, 120000] }];
+	const ts2 = [1700000003000, 1700000006000, 1700000009000];
+	zcharts.renderThroughputLanes(lanesHost, lanes2, ts2, { unit: 'bits', chartStyle: 'area' });
+	assert.strictEqual(rebuilds, 1, 'same sig must NOT rebuild lanes innerHTML');
+	assert.strictEqual(laneObjs[0].svg, svg1);
+	assert.strictEqual(laneObjs[0].rxLine, rxLine1);
+	assert.ok(rxLine1.getAttribute('d') && rxLine1.getAttribute('d').startsWith('M'), 'rx-line d updated via setAttribute');
+	assert.strictEqual(tipEl.style.display, 'block', 'hover crosshair preserved across 3s tick');
+	assert.notStrictEqual(tipEl.innerHTML, tipBefore, 'hover tooltip refreshed with live data');
+
+	// Switching chartStyle area -> bar rebuilds cleanly & clears stale hover
+	zcharts.renderThroughputLanes(lanesHost, lanes2, ts2, { unit: 'bits', chartStyle: 'bar' });
+	assert.strictEqual(rebuilds, 2);
+	assert.strictEqual(lanesHost._zdLanesState.hoverRatio, null);
+
+	zcharts.destroyCharts(lanesHost, null);
+	assert.strictEqual(lanesHost._zdLanesState, null);
+}
+
+// 4. Radar zero-redraw spotlight + disconnecting hovered MAC (RF-3) + XSS escaping (RF-5)
+{
+	let svgEl = null;
+	let hudEl = null;
+	let nodeEls = [];
+	let lblEls = [];
+	const radarHost = {
+		_html: '',
+		get innerHTML() { return this._html; },
+		set innerHTML(v) {
+			this._html = String(v || '');
+			svgEl = makeMiniEl('SVG');
+			hudEl = makeMiniEl('DIV');
+			nodeEls = [];
+			lblEls = [];
+			const nodeRe = /class="zd-radar-node[^"]*"[^>]*data-idx="(\d+)"[^>]*data-mac="([^"]+)"/g;
+			let m;
+			while ((m = nodeRe.exec(this._html)) !== null) {
+				nodeEls.push(makeMiniEl('G', { 'data-idx': m[1], 'data-mac': m[2] }));
+			}
+			const lblRe = /class="zd-radar-lbl[^"]*"[^>]*data-mac="([^"]+)"/g;
+			while ((m = lblRe.exec(this._html)) !== null) {
+				lblEls.push(makeMiniEl('G', { 'data-mac': m[1] }));
+			}
+			svgEl.querySelectorAll = (sel) => {
+				if (sel === '.zd-radar-node') return nodeEls;
+				if (sel === '.zd-radar-lbl') return lblEls;
+				if (sel === '.is-spot') return nodeEls.concat(lblEls).filter((e) => e.classList.contains('is-spot'));
+				return [];
+			};
+		},
+		querySelector(sel) {
+			if (sel === '.zd-radar-svg') return svgEl;
+			if (sel === '[data-zd="radar-hud"]') return hudEl;
+			return null;
+		},
+		querySelectorAll(sel) {
+			if (sel === '.zd-radar-pill') return [];
+			if (sel === '.zd-radar-node') return nodeEls;
+			if (sel === '.zd-radar-lbl') return lblEls;
+			return [];
+		}
+	};
+
+	const radios = [{ band_key: '5g' }];
+	const c1 = [
+		{ type: 'wifi', mac: 'aa:bb:cc:dd:ee:01', band_key: '5g', band: '5 GHz', signal_dbm: -56, _rateTotal: 500000, _id: { name: '<b>Phone</b>' } },
+		{ type: 'wifi', mac: 'aa:bb:cc:dd:ee:02', band_key: '5g', band: '5 GHz', signal_dbm: -78, _rateTotal: 10000, _id: { name: 'Tablet' } }
+	];
+	zcharts.renderWifiRadar(radarHost, c1, radios, { unit: 'bits', lowPower: false });
+	assert.ok(!radarHost.innerHTML.includes('<b>Phone</b>') && radarHost.innerHTML.includes('&lt;b&gt;Phone&lt;/b&gt;'), 'radar label XSS must be escaped');
+	assert.ok(lblEls.length >= 1, 'radar must render AABB-placed labels');
+
+	// Hover first node -> spotlight toggles without rebuilding SVG
+	nodeEls[0]._fire('mouseenter', {});
+	assert.strictEqual(radarHost._zdRadarHoverMac, 'aa:bb:cc:dd:ee:01');
+	assert.strictEqual(svgEl.classList.contains('has-spotlight'), true);
+	assert.strictEqual(nodeEls[0].classList.contains('is-spot'), true);
+	assert.strictEqual(nodeEls[1].classList.contains('is-spot'), false);
+
+	// Re-render while hovered MAC still online -> spotlight & HUD preserved with fresh signal
+	const c1Updated = [
+		{ type: 'wifi', mac: 'aa:bb:cc:dd:ee:01', band_key: '5g', band: '5 GHz', signal_dbm: -52, _rateTotal: 800000, _id: { name: '<b>Phone</b>' } },
+		{ type: 'wifi', mac: 'aa:bb:cc:dd:ee:02', band_key: '5g', band: '5 GHz', signal_dbm: -78, _rateTotal: 10000, _id: { name: 'Tablet' } }
+	];
+	zcharts.renderWifiRadar(radarHost, c1Updated, radios, { unit: 'bits', lowPower: false });
+	assert.strictEqual(svgEl.classList.contains('has-spotlight'), true);
+	assert.ok(hudEl.innerHTML.includes('-52 dBm'), 'HUD updated live while hovering');
+
+	// Re-render after hovered MAC disconnects -> spotlight cleared cleanly, default HUD restored
+	const cDisconnected = [ c1Updated[1] ];
+	zcharts.renderWifiRadar(radarHost, cDisconnected, radios, { unit: 'bits', lowPower: false });
+	assert.strictEqual(radarHost._zdRadarHoverMac, null);
+	assert.strictEqual(svgEl.classList.contains('has-spotlight'), false);
+	assert.ok(hudEl.textContent.includes('悬停或聚焦'));
+
+	zcharts.destroyCharts(null, radarHost);
+	assert.strictEqual(radarHost._zdRadarHoverMac, null);
+}
+
+console.log('CHARTS_V29_OK');
+"""
+        script = (
+            script.replace("__FMT_JS__", json.dumps(str(ROOT / "htdocs/luci-static/resources/zwrt_dash/fmt.js")))
+            .replace("__CHARTS_JS__", json.dumps(str(ROOT / "htdocs/luci-static/resources/zwrt_dash/charts.js")))
+        )
+        res = subprocess.run([NODE, "-e", script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("CHARTS_V29_OK", res.stdout)
+
     def test_ledsched_cross_midnight_and_manual_override(self):
         with tempfile.TemporaryDirectory() as tmp:
             sr = Path(tmp)
