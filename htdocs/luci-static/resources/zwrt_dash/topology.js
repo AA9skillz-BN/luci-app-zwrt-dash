@@ -741,7 +741,7 @@ function syncMotionButton(st) {
 
 function applySpotlightDom(st, nodeId) {
 	if (!st || !st.stage) return;
-	st.hoverNodeId = nodeId || null;
+	st.activeSpotId = nodeId || null;
 	if (!nodeId) {
 		st.spot = null;
 		st.stage.classList.remove('has-spotlight');
@@ -898,6 +898,7 @@ function renderTopology(container, data, derived, opts) {
 
 	// Fast incremental path: preserve exact DOM, Canvas particle phase, spotlight & tilt
 	if (existing && !existing.destroyed && existing.sig === model.sig && existing.stage) {
+		var forceSvg = (existing.unit !== unit);
 		existing.connections = model.connections;
 		existing.lowPower = lowPower;
 		existing.unit = unit;
@@ -905,14 +906,16 @@ function renderTopology(container, data, derived, opts) {
 		patchTopologyNodes(existing.stage, model, compact);
 		existing.geo = computeEdgeGeometry(existing.stage, model.connections);
 		existing.colors = readThemeColors(existing.stage);
-		if (existing.hoverNodeId)
-			existing.spot = computeTopoSpotlight(existing.hoverNodeId, model.connections);
+		var effSpot = existing.hoverNodeId || existing.focusNodeId;
+		if (effSpot)
+			applySpotlightDom(existing, effSpot);
 		if (existing.motionHandle)
 			existing.motionHandle.setLowPower(lowPower);
 		if (existing.tiltHandle)
 			existing.tiltHandle.setDisabled(lowPower);
 		syncMotionButton(existing);
-		drawSvgBaseWires(existing, false);
+		if (!effSpot)
+			drawSvgBaseWires(existing, forceSvg);
 		if (existing.active && existing.ctx)
 			startLoop(existing);
 		return;
@@ -925,7 +928,7 @@ function renderTopology(container, data, derived, opts) {
 		var keys = Object.keys(existing.smoothRates || {});
 		for (var k = 0; k < keys.length; k++)
 			migratedRates[keys[k]] = existing.smoothRates[keys[k]];
-		prevHover = existing.hoverNodeId || null;
+		prevHover = existing.hoverNodeId || existing.focusNodeId || null;
 		destroyTopology(container);
 	}
 
@@ -1074,6 +1077,8 @@ function renderTopology(container, data, derived, opts) {
 		lastDrawMs: 0,
 		lastSvgMs: 0,
 		hoverNodeId: null,
+		focusNodeId: null,
+		activeSpotId: null,
 		spot: null,
 		motionHandle: null,
 		tiltHandle: null,
@@ -1114,27 +1119,36 @@ function renderTopology(container, data, derived, opts) {
 	};
 	if (motionBtn) motionBtn.addEventListener('click', onToggleMotion);
 
-	// Zero-redraw spotlight hover & focus delegation
+	// Zero-redraw spotlight hover & focus delegation (clears cleanly over empty stage gaps)
+	function syncTopoSpot() {
+		var eff = st.hoverNodeId || st.focusNodeId;
+		if (eff !== st.activeSpotId)
+			applySpotlightDom(st, eff);
+	}
 	var onOver = function(ev) {
 		var node = ev && ev.target && ev.target.closest && ev.target.closest('.zd-node');
 		if (node && stage.contains(node)) {
-			var nid = node.getAttribute('data-node-id');
-			if (nid && nid !== st.hoverNodeId) applySpotlightDom(st, nid);
+			st.hoverNodeId = node.getAttribute('data-node-id') || null;
+		} else {
+			st.hoverNodeId = null;
 		}
+		syncTopoSpot();
 	};
 	var onLeave = function() {
-		if (st.hoverNodeId) applySpotlightDom(st, null);
+		st.hoverNodeId = null;
+		syncTopoSpot();
 	};
 	var onFocusIn = function(ev) {
 		var node = ev && ev.target && ev.target.closest && ev.target.closest('.zd-node');
 		if (node && stage.contains(node)) {
-			var nid = node.getAttribute('data-node-id');
-			if (nid && nid !== st.hoverNodeId) applySpotlightDom(st, nid);
+			st.focusNodeId = node.getAttribute('data-node-id') || null;
+			syncTopoSpot();
 		}
 	};
 	var onFocusOut = function(ev) {
 		if (!ev || !ev.relatedTarget || !stage.contains(ev.relatedTarget)) {
-			if (st.hoverNodeId) applySpotlightDom(st, null);
+			st.focusNodeId = null;
+			syncTopoSpot();
 		}
 	};
 	st.handlers = { onOver: onOver, onLeave: onLeave, onFocusIn: onFocusIn, onFocusOut: onFocusOut, onToggleMotion: onToggleMotion };
@@ -1143,8 +1157,10 @@ function renderTopology(container, data, derived, opts) {
 	stage.addEventListener('focusin', onFocusIn);
 	stage.addEventListener('focusout', onFocusOut);
 
-	if (prevHover && stage.querySelector('[data-node-id="' + prevHover + '"]'))
+	if (prevHover && stage.querySelector('[data-node-id="' + prevHover + '"]')) {
+		st.hoverNodeId = prevHover;
 		applySpotlightDom(st, prevHover);
+	}
 
 	if (typeof ResizeObserver !== 'undefined') {
 		container._zdRo = new ResizeObserver(function() {

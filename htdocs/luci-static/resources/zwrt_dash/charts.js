@@ -655,10 +655,26 @@ function layoutRadarLabels(nodes, opts) {
 		return Math.sqrt(dx * dx + dy * dy) < apR;
 	}
 
+	function hitsNodeDot(box) {
+		var dotR = 6.8;
+		for (var k = 0; k < list.length; k++) {
+			var nd = list[k];
+			var nx = Math.max(box.x1, Math.min(nd.x, box.x2));
+			var ny = Math.max(box.y1, Math.min(nd.y, box.y2));
+			var dx = nx - nd.x;
+			var dy = ny - nd.y;
+			if (Math.sqrt(dx * dx + dy * dy) < dotR)
+				return true;
+		}
+		return false;
+	}
+
 	function isValidBox(box) {
 		if (box.x1 < minX || box.x2 > maxX || box.y1 < minY || box.y2 > maxY)
 			return false;
 		if (hitsAp(box))
+			return false;
+		if (hitsNodeDot(box))
 			return false;
 		for (var i = 0; i < placedBoxes.length; i++) {
 			if (boxesOverlap(box, placedBoxes[i]))
@@ -667,7 +683,7 @@ function layoutRadarLabels(nodes, opts) {
 		return true;
 	}
 
-	// Phase 2: greedy 8-direction candidate AABB placement
+	// Phase 2: greedy 10-direction candidate AABB placement
 	for (var i = 0; i < list.length && placed.length < maxLabels; i++) {
 		var n = list[i];
 		var cl = n.client || {};
@@ -685,14 +701,16 @@ function layoutRadarLabels(nodes, opts) {
 		var uy = rdy / rlen;
 
 		var candidates = [
-			{ cx: n.x, cy: n.y - 14 },
-			{ cx: n.x + hw + 9, cy: n.y - 9 },
-			{ cx: n.x + hw + 10, cy: n.y },
-			{ cx: n.x, cy: n.y + 15 },
-			{ cx: n.x - hw - 9, cy: n.y + 9 },
-			{ cx: n.x - hw - 10, cy: n.y },
-			{ cx: n.x + ux * (hw + 12), cy: n.y + uy * 16 },
-			{ cx: n.x + ux * (hw + 16), cy: n.y + uy * 26 }
+			{ cx: n.x, cy: n.y - 16 },
+			{ cx: n.x + hw + 10, cy: n.y - 10 },
+			{ cx: n.x + hw + 11, cy: n.y },
+			{ cx: n.x, cy: n.y + 16 },
+			{ cx: n.x - hw - 10, cy: n.y + 10 },
+			{ cx: n.x - hw - 11, cy: n.y },
+			{ cx: n.x + ux * (hw + 14), cy: n.y + uy * 18 },
+			{ cx: n.x + ux * (hw + 18), cy: n.y + uy * 28 },
+			{ cx: n.x - uy * (hw + 12), cy: n.y + ux * 18 },
+			{ cx: n.x + uy * (hw + 12), cy: n.y - ux * 18 }
 		];
 
 		for (var c = 0; c < candidates.length; c++) {
@@ -748,30 +766,13 @@ function renderWifiRadar(container, clients, radios, opts) {
 	var counts = layout.counts;
 	var labels = layoutRadarLabels(nodes, { maxLabels: 8 });
 
-	var pillsHtml = '<button type="button" class="zd-radar-pill' + (bandFilter === 'all' ? ' is-active' : '') + '" data-rband="all">全部</button>';
-	for (var b = 0; b < activeBands.length; b++) {
-		var bId = activeBands[b];
-		pillsHtml += '<button type="button" class="zd-radar-pill is-band-' + zfmt.escHtml(bId) + (bandFilter === bId ? ' is-active' : '') + '" data-rband="' + zfmt.escHtml(bId) + '">' + zfmt.escHtml(bandLabels[bId] || bId) + '</button>';
-	}
-
-	var nodesSvg = '';
 	var idxByMac = {};
-	for (var i = 0; i < nodes.length; i++) {
-		var n = nodes[i];
-		idxByMac[n.mac] = i;
-		var c = n.client;
-		var name = (c._id && c._id.name) || c.alias || c.dhcp_name || c.mac || '终端';
-		var bandTxt = c.band || bandLabels[n.bandKey] || n.bandKey;
-		var expLabel = (c._exp && c._exp.label) ? (c._exp.label + ' ' + c._exp.score + '分') : '';
-		var aria = name + ' · ' + bandTxt + ' · ' + n.signal + ' dBm' + (expLabel ? (' · ' + expLabel) : '');
-		var cls = 'zd-radar-node is-band-' + zfmt.escHtml(n.bandKey) + (n.weak ? ' is-weak' : '') + (n.active && !lowPower ? ' is-active' : '');
-		nodesSvg += '<g class="' + cls + '" tabindex="0" role="button" data-idx="' + i + '" data-mac="' + zfmt.escHtml(n.mac) + '" aria-label="' + zfmt.escHtml(aria) + '">' +
-			(n.active && !lowPower ? '<circle class="zd-radar-halo" cx="' + n.x + '" cy="' + n.y + '" r="10.5"/>' : '') +
-			(n.weak ? '<circle class="zd-radar-warn-ring" cx="' + n.x + '" cy="' + n.y + '" r="9.5" fill="none" stroke="var(--zd-warn)" stroke-width="1.4" stroke-dasharray="3 2"/>' : '') +
-			'<circle class="zd-radar-hit" cx="' + n.x + '" cy="' + n.y + '" r="11" fill="transparent"/>' +
-			'<circle class="zd-radar-dot" cx="' + n.x + '" cy="' + n.y + '" r="5.2"/>' +
-			'</g>';
+	var macList = [];
+	for (var im = 0; im < nodes.length; im++) {
+		idxByMac[nodes[im].mac] = im;
+		macList.push(nodes[im].mac);
 	}
+	var radarSig = bandFilter + '|' + activeBands.join(',') + '|' + (lowPower ? 'L' : 'N') + '|' + macList.join(',');
 
 	var labelsSvg = '';
 	for (var li = 0; li < labels.length; li++) {
@@ -784,20 +785,100 @@ function renderWifiRadar(container, clients, radios, opts) {
 			'</g>';
 	}
 
-	var emptyOverlay = nodes.length === 0
-		? '<div class="zd-radar-empty">当前暂无在线无线终端</div>'
-		: '';
-
 	var defaultHud = nodes.length === 0
 		? '当前筛选条件下无无线终端'
 		: '悬停或聚焦点位查看信号详情 · 点击打开终端抽屉';
+
+	// Fast incremental update path (preserves <svg>, node DOM identity, keyboard focus & halo animation phase)
+	var prevState = container._zdRadarState;
+	if (prevState && prevState.sig === radarSig && prevState.svg && prevState.nodeEls.length === nodes.length) {
+		prevState.nodes = nodes;
+		prevState.idxByMac = idxByMac;
+		prevState.unit = unit;
+		prevState.defaultHud = defaultHud;
+		prevState.onSelectClient = o.onSelectClient;
+		prevState.onChangeBand = o.onChangeBand;
+
+		for (var pi = 0; pi < nodes.length; pi++) {
+			var pn = nodes[pi];
+			var pEl = prevState.nodeEls[pi];
+			if (!pEl) continue;
+			var pc = pn.client;
+			var pName = (pc._id && pc._id.name) || pc.alias || pc.dhcp_name || pc.mac || '终端';
+			var pBand = pc.band || bandLabels[pn.bandKey] || pn.bandKey;
+			var pExp = (pc._exp && pc._exp.label) ? (pc._exp.label + ' ' + pc._exp.score + '分') : '';
+			var pAria = pName + ' · ' + pBand + ' · ' + pn.signal + ' dBm' + (pExp ? (' · ' + pExp) : '');
+			pEl.setAttribute('data-idx', String(pi));
+			pEl.setAttribute('aria-label', pAria);
+			if (pEl.classList) {
+				pEl.classList.toggle('is-weak', !!pn.weak);
+				pEl.classList.toggle('is-active', !!(pn.active && !lowPower));
+			}
+			var dot = pEl.querySelector ? pEl.querySelector('.zd-radar-dot') : null;
+			var hit = pEl.querySelector ? pEl.querySelector('.zd-radar-hit') : null;
+			var halo = pEl.querySelector ? pEl.querySelector('.zd-radar-halo') : null;
+			var warnR = pEl.querySelector ? pEl.querySelector('.zd-radar-warn-ring') : null;
+			if (dot) { dot.setAttribute('cx', String(pn.x)); dot.setAttribute('cy', String(pn.y)); }
+			if (hit) { hit.setAttribute('cx', String(pn.x)); hit.setAttribute('cy', String(pn.y)); }
+			if (halo) {
+				halo.setAttribute('cx', String(pn.x));
+				halo.setAttribute('cy', String(pn.y));
+				if (halo.style) halo.style.display = (pn.active && !lowPower) ? '' : 'none';
+			}
+			if (warnR) {
+				warnR.setAttribute('cx', String(pn.x));
+				warnR.setAttribute('cy', String(pn.y));
+				if (warnR.style) warnR.style.display = pn.weak ? '' : 'none';
+			}
+		}
+
+		if (prevState.labelsLayer)
+			prevState.labelsLayer.innerHTML = labelsSvg;
+		if (prevState.countEl) prevState.countEl.textContent = counts.total + ' 台在线';
+		if (prevState.strongEl) prevState.strongEl.textContent = String(counts.strong);
+		if (prevState.goodEl) prevState.goodEl.textContent = String(counts.good);
+		if (prevState.weakEl) prevState.weakEl.textContent = String(counts.weak);
+
+		if (container._zdRadarHoverMac)
+			prevState.applySpotlight(container._zdRadarHoverMac);
+		else if (prevState.hud)
+			prevState.hud.textContent = defaultHud;
+		return;
+	}
+
+	var pillsHtml = '<button type="button" class="zd-radar-pill' + (bandFilter === 'all' ? ' is-active' : '') + '" data-rband="all">全部</button>';
+	for (var b = 0; b < activeBands.length; b++) {
+		var bId = activeBands[b];
+		pillsHtml += '<button type="button" class="zd-radar-pill is-band-' + zfmt.escHtml(bId) + (bandFilter === bId ? ' is-active' : '') + '" data-rband="' + zfmt.escHtml(bId) + '">' + zfmt.escHtml(bandLabels[bId] || bId) + '</button>';
+	}
+
+	var nodesSvg = '';
+	for (var i = 0; i < nodes.length; i++) {
+		var n = nodes[i];
+		var c = n.client;
+		var name = (c._id && c._id.name) || c.alias || c.dhcp_name || c.mac || '终端';
+		var bandTxt = c.band || bandLabels[n.bandKey] || n.bandKey;
+		var expLabel = (c._exp && c._exp.label) ? (c._exp.label + ' ' + c._exp.score + '分') : '';
+		var aria = name + ' · ' + bandTxt + ' · ' + n.signal + ' dBm' + (expLabel ? (' · ' + expLabel) : '');
+		var cls = 'zd-radar-node is-band-' + zfmt.escHtml(n.bandKey) + (n.weak ? ' is-weak' : '') + (n.active && !lowPower ? ' is-active' : '');
+		nodesSvg += '<g class="' + cls + '" tabindex="0" role="button" data-idx="' + i + '" data-mac="' + zfmt.escHtml(n.mac) + '" aria-label="' + zfmt.escHtml(aria) + '">' +
+			'<circle class="zd-radar-halo" cx="' + n.x + '" cy="' + n.y + '" r="10.5"' + (n.active && !lowPower ? '' : ' style="display:none"') + '/>' +
+			'<circle class="zd-radar-warn-ring" cx="' + n.x + '" cy="' + n.y + '" r="9.5" fill="none" stroke="var(--zd-warn)" stroke-width="1.4" stroke-dasharray="3 2"' + (n.weak ? '' : ' style="display:none"') + '/>' +
+			'<circle class="zd-radar-hit" cx="' + n.x + '" cy="' + n.y + '" r="11" fill="transparent"/>' +
+			'<circle class="zd-radar-dot" cx="' + n.x + '" cy="' + n.y + '" r="5.2"/>' +
+			'</g>';
+	}
+
+	var emptyOverlay = nodes.length === 0
+		? '<div class="zd-radar-empty">当前暂无在线无线终端</div>'
+		: '';
 
 	container.innerHTML = '' +
 		'<div class="zd-card-head">' +
 		'<div class="zd-card-title-grp">' +
 		'<span class="zd-card-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/></svg></span>' +
 		'<h3>Wi-Fi 信号极坐标雷达</h3>' +
-		'<span class="zd-head-hint">' + counts.total + ' 台在线</span>' +
+		'<span class="zd-head-hint" data-role="radar-count">' + counts.total + ' 台在线</span>' +
 		'</div>' +
 		'<div class="zd-radar-pills" role="group" aria-label="频段筛选">' + pillsHtml + '</div>' +
 		'</div>' +
@@ -816,25 +897,44 @@ function renderWifiRadar(container, clients, radios, opts) {
 		'<circle class="zd-radar-ap" cx="160" cy="130" r="4"/>' +
 		'<text class="zd-radar-ap-lbl" x="160" y="147" text-anchor="middle">AP</text>' +
 		nodesSvg +
-		labelsSvg +
+		'<g data-role="radar-labels">' + labelsSvg + '</g>' +
 		'</svg>' +
 		emptyOverlay +
 		'</div>' +
 		'<div class="zd-radar-hud" data-zd="radar-hud" aria-live="polite">' + zfmt.escHtml(defaultHud) + '</div>' +
 		'<div class="zd-radar-foot">' +
-		'<span class="zd-rf-chip"><i class="zd-rf-dot is-ok"></i>极佳 ≥-55 <strong>' + counts.strong + '</strong></span>' +
-		'<span class="zd-rf-chip"><i class="zd-rf-dot is-good"></i>良好 -55~-70 <strong>' + counts.good + '</strong></span>' +
-		'<span class="zd-rf-chip"><i class="zd-rf-dot is-weak"></i>偏弱 &lt;-70 <strong>' + counts.weak + '</strong></span>' +
+		'<span class="zd-rf-chip"><i class="zd-rf-dot is-ok"></i>极佳 ≥-55 <strong data-role="rf-strong">' + counts.strong + '</strong></span>' +
+		'<span class="zd-rf-chip"><i class="zd-rf-dot is-good"></i>良好 -55~-70 <strong data-role="rf-good">' + counts.good + '</strong></span>' +
+		'<span class="zd-rf-chip"><i class="zd-rf-dot is-weak"></i>偏弱 &lt;-70 <strong data-role="rf-weak">' + counts.weak + '</strong></span>' +
 		'</div>' +
 		'</div>';
 
 	var svg = container.querySelector('.zd-radar-svg');
 	var hud = container.querySelector('[data-zd="radar-hud"]');
+	var labelsLayer = container.querySelector('[data-role="radar-labels"]');
 	var nodeEls = container.querySelectorAll('.zd-radar-node');
-	var lblEls = container.querySelectorAll('.zd-radar-lbl');
+
+	var rState = {
+		sig: radarSig,
+		svg: svg,
+		hud: hud,
+		labelsLayer: labelsLayer,
+		countEl: container.querySelector('[data-role="radar-count"]'),
+		strongEl: container.querySelector('[data-role="rf-strong"]'),
+		goodEl: container.querySelector('[data-role="rf-good"]'),
+		weakEl: container.querySelector('[data-role="rf-weak"]'),
+		nodeEls: nodeEls,
+		nodes: nodes,
+		idxByMac: idxByMac,
+		unit: unit,
+		defaultHud: defaultHud,
+		onSelectClient: o.onSelectClient,
+		onChangeBand: o.onChangeBand,
+		applySpotlight: null
+	};
 
 	function showNodeHud(idx) {
-		var item = nodes[idx];
+		var item = rState.nodes[idx];
 		if (!item || !hud) return;
 		var cl = item.client;
 		var nm = (cl._id && cl._id.name) || cl.alias || cl.dhcp_name || cl.mac || '终端';
@@ -843,7 +943,7 @@ function renderWifiRadar(container, clients, radios, opts) {
 		var nego = (cl.tx_rate_mbps || cl.rx_rate_mbps)
 			? (' · 协商 ' + Math.round(cl.tx_rate_mbps || 0) + '/' + Math.round(cl.rx_rate_mbps || 0) + ' Mbps')
 			: '';
-		var rate = cl._rateTotal > 0 ? (' · 实时 ' + zfmt.fmtRate(cl._rateTotal, unit)) : '';
+		var rate = cl._rateTotal > 0 ? (' · 实时 ' + zfmt.fmtRate(cl._rateTotal, rState.unit)) : '';
 		var score = (cl._exp && cl._exp.label) ? (' · ' + cl._exp.label + ' ' + cl._exp.score + '分') : '';
 		var warnTag = item.weak ? '<span class="zd-radar-warn-tag">⚠ 信号偏弱</span> ' : '';
 		hud.innerHTML = warnTag + '<strong>' + zfmt.escHtml(nm) + '</strong><span>' +
@@ -853,39 +953,46 @@ function renderWifiRadar(container, clients, radios, opts) {
 	function clearSpotlight() {
 		container._zdRadarHoverMac = null;
 		if (svg && svg.classList) svg.classList.remove('has-spotlight');
-		for (var i = 0; i < nodeEls.length; i++)
-			if (nodeEls[i].classList) nodeEls[i].classList.remove('is-spot');
-		for (var j = 0; j < lblEls.length; j++)
-			if (lblEls[j].classList) lblEls[j].classList.remove('is-spot');
-		if (hud) hud.textContent = defaultHud;
+		for (var i = 0; i < rState.nodeEls.length; i++)
+			if (rState.nodeEls[i].classList) rState.nodeEls[i].classList.remove('is-spot');
+		var curLbls = svg ? svg.querySelectorAll('.zd-radar-lbl') : [];
+		for (var j = 0; j < curLbls.length; j++)
+			if (curLbls[j].classList) curLbls[j].classList.remove('is-spot');
+		if (hud) hud.textContent = rState.defaultHud;
 	}
 
 	function applyRadarSpotlight(mac) {
-		if (!mac || idxByMac[mac] == null) {
+		if (!mac || rState.idxByMac[mac] == null) {
 			clearSpotlight();
 			return;
 		}
 		container._zdRadarHoverMac = mac;
 		if (svg && svg.classList) svg.classList.add('has-spotlight');
-		for (var i = 0; i < nodeEls.length; i++) {
-			var nMac = nodeEls[i].getAttribute('data-mac');
-			if (nodeEls[i].classList) nodeEls[i].classList.toggle('is-spot', nMac === mac);
+		for (var i = 0; i < rState.nodeEls.length; i++) {
+			var nMac = rState.nodeEls[i].getAttribute('data-mac');
+			if (rState.nodeEls[i].classList) rState.nodeEls[i].classList.toggle('is-spot', nMac === mac);
 		}
-		for (var j = 0; j < lblEls.length; j++) {
-			var lMac = lblEls[j].getAttribute('data-mac');
-			if (lblEls[j].classList) lblEls[j].classList.toggle('is-spot', lMac === mac);
+		var curLbls = svg ? svg.querySelectorAll('.zd-radar-lbl') : [];
+		for (var j = 0; j < curLbls.length; j++) {
+			var lMac = curLbls[j].getAttribute('data-mac');
+			if (curLbls[j].classList) curLbls[j].classList.toggle('is-spot', lMac === mac);
 		}
-		showNodeHud(idxByMac[mac]);
+		showNodeHud(rState.idxByMac[mac]);
 	}
 
+	rState.applySpotlight = applyRadarSpotlight;
+	container._zdRadarState = rState;
+
 	var pillEls = container.querySelectorAll('.zd-radar-pill');
-	for (var pi = 0; pi < pillEls.length; pi++) {
-		pillEls[pi].addEventListener('click', function() {
+	for (var pIdx = 0; pIdx < pillEls.length; pIdx++) {
+		pillEls[pIdx].addEventListener('click', function() {
 			var nextBand = this.getAttribute('data-rband') || 'all';
-			if (typeof o.onChangeBand === 'function')
-				o.onChangeBand(nextBand);
+			if (typeof rState.onChangeBand === 'function')
+				rState.onChangeBand(nextBand);
 		});
 	}
+
+	if (svg) svg.addEventListener('mouseleave', clearSpotlight);
 
 	for (var ni = 0; ni < nodeEls.length; ni++) {
 		nodeEls[ni].addEventListener('mouseenter', function() {
@@ -898,20 +1005,19 @@ function renderWifiRadar(container, clients, radios, opts) {
 		nodeEls[ni].addEventListener('blur', clearSpotlight);
 		nodeEls[ni].addEventListener('click', function() {
 			var mac = this.getAttribute('data-mac');
-			if (mac && typeof o.onSelectClient === 'function')
-				o.onSelectClient(mac);
+			if (mac && typeof rState.onSelectClient === 'function')
+				rState.onSelectClient(mac);
 		});
 		nodeEls[ni].addEventListener('keydown', function(ev) {
 			if (ev.key === 'Enter' || ev.key === ' ') {
 				ev.preventDefault();
 				var mac = this.getAttribute('data-mac');
-				if (mac && typeof o.onSelectClient === 'function')
-					o.onSelectClient(mac);
+				if (mac && typeof rState.onSelectClient === 'function')
+					rState.onSelectClient(mac);
 			}
 		});
 	}
 
-	// Preserve active hover spotlight & HUD across 3s polls, or clear cleanly if MAC disconnected
 	if (container._zdRadarHoverMac)
 		applyRadarSpotlight(container._zdRadarHoverMac);
 }
@@ -1145,7 +1251,10 @@ function renderConntrackInsights(container, conntrack, clients, opts) {
 
 function destroyCharts(lanesHost, radarHost) {
 	if (lanesHost) lanesHost._zdLanesState = null;
-	if (radarHost) radarHost._zdRadarHoverMac = null;
+	if (radarHost) {
+		radarHost._zdRadarHoverMac = null;
+		radarHost._zdRadarState = null;
+	}
 }
 
 return baseclass.extend({

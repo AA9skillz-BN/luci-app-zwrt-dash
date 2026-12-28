@@ -3273,10 +3273,14 @@ button.zd-hm-cell:focus-visible {
 .dt-page.zd-page.is-lowpower .zd-radar-dot,
 .dt-page.zd-page.is-lowpower .zd-hm-cell,
 .dt-page.zd-page.is-lowpower .zd-top-bar-fill,
+.dt-page.zd-page.is-lowpower .zd-led-pulse,
+.dt-page.zd-page.is-lowpower .zd-cnc-fan-glow,
 html[data-aurora-motion="off"] .zd-radar-halo,
 html[data-aurora-motion="off"] .zd-radar-dot,
 html[data-aurora-motion="off"] .zd-hm-cell,
-html[data-aurora-motion="off"] .zd-top-bar-fill {
+html[data-aurora-motion="off"] .zd-top-bar-fill,
+html[data-aurora-motion="off"] .zd-led-pulse,
+html[data-aurora-motion="off"] .zd-cnc-fan-glow {
 	animation: none !important;
 	transition: none !important;
 }
@@ -3285,7 +3289,9 @@ html[data-aurora-motion="off"] .zd-top-bar-fill {
 	.zd-radar-halo,
 	.zd-hm-cell,
 	.zd-radar-dot,
-	.zd-top-bar-fill {
+	.zd-top-bar-fill,
+	.zd-led-pulse,
+	.zd-cnc-fan-glow {
 		animation: none !important;
 		transition: none !important;
 	}
