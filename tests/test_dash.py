@@ -740,6 +740,357 @@ console.log('MOTION_MATH_OK');
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         self.assertIn("MOTION_MATH_OK", res.stdout)
 
+    @unittest.skipUnless(NODE, "node runtime required")
+    def test_topology_persistent_dom_spotlight_and_cleanup_in_node(self):
+        css = (ROOT / "htdocs/luci-static/resources/view/zwrt-dash/overview.css").read_text(encoding="utf-8")
+        for tok in (".zd-topo-canvas", ".zd-topo-motion-btn", ".zd-topo-stage.has-spotlight", "--zw-glare-x"):
+            self.assertIn(tok, css, f"overview.css missing {tok}")
+        self.assertNotIn("backdrop-filter", re.sub(r"/\*[\s\S]*?\*/", "", css))
+
+        drawer_js = (ROOT / "htdocs/luci-static/resources/zwrt_dash/drawer.js").read_text(encoding="utf-8")
+        self.assertIn("zwrt_dash.motion", drawer_js)
+        self.assertIn("bindTilt", drawer_js)
+        self.assertIn("twinTilt", drawer_js)
+
+        script = r"""
+const fs = require('fs');
+const assert = require('assert');
+const fmtSrc = fs.readFileSync(__FMT_JS__, 'utf8').replace(/^'require .*';$/gm, '');
+const motionSrc = fs.readFileSync(__MOTION_JS__, 'utf8').replace(/^'require .*';$/gm, '');
+const topoSrc = fs.readFileSync(__TOPO_JS__, 'utf8').replace(/^'require .*';$/gm, '');
+
+const baseclass = { extend: (o) => o };
+const zfmt = new Function('baseclass', fmtSrc)(baseclass);
+
+function makeNodeMock(tag, attrs) {
+	const classes = new Set();
+	const listeners = {};
+	const style = {
+		transform: '',
+		setProperty() {},
+		removeProperty() {},
+		getPropertyValue() { return ''; }
+	};
+	const attrMap = Object.assign({}, attrs || {});
+	const el = {
+		tagName: String(tag || 'DIV').toUpperCase(),
+		nodeType: 1,
+		_attrs: attrMap,
+		_listeners: listeners,
+		_children: [],
+		_html: '',
+		_text: '',
+		disabled: false,
+		width: 0,
+		height: 0,
+		style,
+		classList: {
+			add(...cs) { cs.forEach((c) => c && classes.add(c)); },
+			remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+			contains(c) { return classes.has(c); },
+			toggle(c, f) { if (f === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); } else if (f) classes.add(c); else classes.delete(c); }
+		},
+		getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrMap, k) ? attrMap[k] : null; },
+		setAttribute(k, v) { attrMap[k] = String(v); },
+		removeAttribute(k) { delete attrMap[k]; },
+		getBoundingClientRect() { return el._rect || { left: 0, top: 0, right: 800, bottom: 320, width: 800, height: 320 }; },
+		addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+		removeEventListener(ev, fn) { listeners[ev] = (listeners[ev] || []).filter((f) => f !== fn); },
+		contains(target) { return target === el || el._children.some((c) => c === target || (c.contains && c.contains(target))); },
+		closest(sel) {
+			if (sel === '.zd-node' && classes.has('zd-node')) return el;
+			return null;
+		},
+		get textContent() { return el._text; },
+		set textContent(v) { el._text = String(v == null ? '' : v); },
+		get innerHTML() { return el._html; },
+		set innerHTML(v) { el._html = String(v == null ? '' : v); },
+		_fire(ev, payload) { (listeners[ev] || []).slice().forEach((fn) => fn(payload || {})); }
+	};
+	return el;
+}
+
+function makeTopoContainer(noCanvas2d) {
+	let rebuildCount = 0;
+	let stageEl = null;
+	let canvasEl = null;
+	let svgEl = null;
+	let motionBtnEl = null;
+	let cncFrameEl = null;
+	let nodeMap = {};
+	let canvasDrawCalls = 0;
+
+	const ctx2d = noCanvas2d ? null : {
+		setTransform() {},
+		clearRect() {},
+		save() {},
+		restore() {},
+		beginPath() {},
+		moveTo() {},
+		bezierCurveTo() {},
+		stroke() {},
+		arc() {},
+		fill() { canvasDrawCalls++; },
+		strokeStyle: '',
+		fillStyle: '',
+		lineWidth: 1,
+		lineCap: 'round',
+		globalAlpha: 1
+	};
+
+	function parseNodesFromHtml(html) {
+		nodeMap = {};
+		const re = /data-node-id="([^"]+)"/g;
+		let m;
+		let idx = 0;
+		while ((m = re.exec(html)) !== null) {
+			const id = m[1];
+			const n = makeNodeMock('BUTTON', { 'data-node-id': id });
+			n.classList.add('zd-node');
+			const col = id.startsWith('up-') ? 0 : (id === 'center-twin' ? 1 : (id.startsWith('radio-') || id === 'wired-hub' ? 2 : 3));
+			n._rect = { left: 20 + col * 220, right: 180 + col * 220, top: 30 + (idx % 3) * 80, bottom: 90 + (idx % 3) * 80, width: 160, height: 60 };
+			const fields = {};
+			n.querySelector = (sel) => {
+				const fm = sel.match(/\[data-field="([^"]+)"\]/);
+				if (fm) {
+					if (!fields[fm[1]]) fields[fm[1]] = makeNodeMock('DIV');
+					return fields[fm[1]];
+				}
+				if (sel === '.zd-cnc-frame') return cncFrameEl;
+				return null;
+			};
+			n._fields = fields;
+			nodeMap[id] = n;
+			idx++;
+		}
+	}
+
+	const container = {
+		_html: '',
+		get rebuildCount() { return rebuildCount; },
+		get canvasDrawCalls() { return canvasDrawCalls; },
+		get stage() { return stageEl; },
+		get nodeMap() { return nodeMap; },
+		get motionBtn() { return motionBtnEl; },
+		get innerHTML() { return this._html; },
+		set innerHTML(v) {
+			rebuildCount++;
+			this._html = String(v || '');
+			stageEl = makeNodeMock('DIV');
+			stageEl.classList.add('zd-topo-stage');
+			canvasEl = makeNodeMock('CANVAS');
+			canvasEl.getContext = (kind) => (kind === '2d' ? ctx2d : null);
+			svgEl = makeNodeMock('SVG');
+			motionBtnEl = makeNodeMock('BUTTON');
+			motionBtnEl.classList.add('zd-topo-motion-btn');
+			cncFrameEl = makeNodeMock('DIV');
+			cncFrameEl.classList.add('zd-cnc-frame');
+			parseNodesFromHtml(this._html);
+			stageEl.querySelector = (sel) => {
+				if (sel === '.zd-topo-canvas') return canvasEl;
+				if (sel === '.zd-topo-wires') return svgEl;
+				if (sel === '.zd-topo-motion-btn') return motionBtnEl;
+				if (sel === '.zd-cnc-frame') return cncFrameEl;
+				const nm = sel.match(/\[data-node-id="([^"]+)"\]/);
+				if (nm) return nodeMap[nm[1]] || null;
+				return null;
+			};
+			stageEl.querySelectorAll = (sel) => {
+				if (sel === '.zd-node' || sel === '[data-node-id]') return Object.values(nodeMap);
+				if (sel === '.is-spot') return Object.values(nodeMap).filter((n) => n.classList.contains('is-spot'));
+				return [];
+			};
+		},
+		querySelector(sel) {
+			if (sel === '.zd-topo-stage') return stageEl;
+			if (stageEl) return stageEl.querySelector(sel);
+			return null;
+		}
+	};
+	return container;
+}
+
+const storage = {};
+let rafMap = new Map();
+let rafNext = 1;
+let roCount = 0;
+let roDisconnects = 0;
+const fakeDoc = {
+	visibilityState: 'visible',
+	documentElement: { getAttribute: () => null },
+	addEventListener() {},
+	removeEventListener() {}
+};
+const fakeWin = {
+	devicePixelRatio: 2,
+	localStorage: {
+		getItem(k) { return Object.prototype.hasOwnProperty.call(storage, k) ? storage[k] : null; },
+		setItem(k, v) { storage[k] = String(v); }
+	},
+	getComputedStyle() {
+		return {
+			getPropertyValue(k) {
+				if (k === '--zd-dl') return '#0ea5e9';
+				if (k === '--zd-accent') return '#2563eb';
+				return '#64748b';
+			}
+		};
+	}
+};
+const ResizeObserverStub = class {
+	constructor(cb) { this.cb = cb; roCount++; }
+	observe() {}
+	disconnect() { roDisconnects++; }
+};
+const requestAnimationFrameStub = (fn) => { const id = rafNext++; rafMap.set(id, fn); return id; };
+const cancelAnimationFrameStub = (id) => { rafMap.delete(id); };
+
+const zmotion = new Function(
+	'baseclass', 'window', 'document', 'requestAnimationFrame', 'cancelAnimationFrame',
+	motionSrc
+)(baseclass, fakeWin, fakeDoc, requestAnimationFrameStub, cancelAnimationFrameStub);
+
+const ztopo = new Function(
+	'baseclass', 'zfmt', 'zmotion', 'window', 'document', 'ResizeObserver', 'requestAnimationFrame', 'cancelAnimationFrame',
+	topoSrc
+)(baseclass, zfmt, zmotion, fakeWin, fakeDoc, ResizeObserverStub, requestAnimationFrameStub, cancelAnimationFrameStub);
+
+// 1. computeTopoSpotlight exact online/primary rules
+{
+	assert.strictEqual(typeof ztopo.computeTopoSpotlight, 'function');
+	const conns = [
+		{ from: 'up-5g', to: 'center-twin', online: true, primary: true },
+		{ from: 'up-wan', to: 'center-twin', online: false, primary: false },
+		{ from: 'center-twin', to: 'radio-r0', online: true },
+		{ from: 'radio-r0', to: 'ssid-r0-0', online: true },
+		{ from: 'center-twin', to: 'wired-hub', online: true },
+		{ from: 'wired-hub', to: 'port-lan1', online: false }
+	];
+	// Downstream SSID highlights online uplink up-5g, excludes offline up-wan & unrelated branches
+	const sSsid = ztopo.computeTopoSpotlight('ssid-r0-0', conns);
+	assert.strictEqual(sSsid.nodes['ssid-r0-0'], true);
+	assert.strictEqual(sSsid.nodes['radio-r0'], true);
+	assert.strictEqual(sSsid.nodes['center-twin'], true);
+	assert.strictEqual(sSsid.nodes['up-5g'], true);
+	assert.ok(!sSsid.nodes['up-wan'], 'offline uplink must stay dimmed');
+	assert.ok(!sSsid.nodes['wired-hub']);
+
+	// If both uplinks offline, fallback to primary uplink
+	const connsAllOff = conns.map((c) => c.from === 'up-5g' ? Object.assign({}, c, { online: false }) : c);
+	const sFallback = ztopo.computeTopoSpotlight('ssid-r0-0', connsAllOff);
+	assert.strictEqual(sFallback.nodes['up-5g'], true, 'primary uplink highlighted when all uplinks offline');
+	assert.ok(!sFallback.nodes['up-wan']);
+
+	// Hovering up-5g isolates up-5g and highlights online downstream, excludes up-wan & offline port-lan1
+	const sUp = ztopo.computeTopoSpotlight('up-5g', conns);
+	assert.strictEqual(sUp.nodes['up-5g'], true);
+	assert.strictEqual(sUp.nodes['radio-r0'], true);
+	assert.strictEqual(sUp.nodes['ssid-r0-0'], true);
+	assert.ok(!sUp.nodes['up-wan']);
+	assert.ok(!sUp.nodes['port-lan1'], 'offline leaf stays dimmed');
+
+	// Hovering center-twin highlights online links only
+	const sCenter = ztopo.computeTopoSpotlight('center-twin', conns);
+	assert.strictEqual(sCenter.nodes['up-5g'], true);
+	assert.strictEqual(sCenter.nodes['radio-r0'], true);
+	assert.ok(!sCenter.nodes['up-wan']);
+	assert.ok(!sCenter.nodes['port-lan1']);
+}
+
+function makeSampleData(ssidName, rateBytes) {
+	return {
+		data: {
+			capabilities: { modem: true },
+			system: { board_name: 'airpi,ap3000m', model: 'AP3000M', lan_ip: '192.168.88.1', uptime: 3600 },
+			thermal: { has_fan: true, fan_pct: 40 },
+			fm350: { active: true, available: true, operator: 'CMCC', rat: '5G NR', band: 'n78', ipv4: '10.0.0.2', iface: 'eth2' },
+			wan: { up: false, iface: 'wan' },
+			uplink: { primary: 'fm350' },
+			wifi: { radios: [{ device: 'radio0', band: '5 GHz', band_key: '5g', up: true, channel: 36, width_mhz: 160, ifaces: [{ ifname: 'phy0-ap0', ssid: ssidName, up: true }] }] },
+			ports: [{ dev: 'lan1', label: 'LAN1', role: 'lan', up: true, speed: 2500 }]
+		},
+		derived: {
+			fmRate: { rx: rateBytes, tx: Math.round(rateBytes * 0.2) },
+			wanRate: { rx: 0, tx: 0 },
+			radioRate: { radio0: { rx: rateBytes, tx: 1000 } },
+			portRate: { lan1: { rx: 0, tx: 0 } },
+			clients: [{ type: 'wifi', radio: 'radio0', ifname: 'phy0-ap0', ssid: ssidName, signal_dbm: -58, _id: { name: 'Phone' } }],
+			hotZone: { c: 52.4 }
+		}
+	};
+}
+
+// 2. Persistent DOM reuse + XSS safety + smoothRate migration + Pause/Play + destroyTopology
+{
+	const box = makeTopoContainer(false);
+	const s1 = makeSampleData('Home5G', 5 * 1048576);
+	ztopo.renderTopology(box, s1.data, s1.derived, { unit: 'bits', compact: false, lowPower: false });
+	assert.strictEqual(box.rebuildCount, 1);
+	const stage1 = box.stage;
+	const ssidNode1 = box.nodeMap['ssid-radio0-0'];
+	assert.ok(stage1 && ssidNode1);
+
+	// Step two rAF frames (popping each firing callback like a real browser) so smoothRates advances > 0
+	function stepOneRaf(ts) {
+		const entry = Array.from(rafMap.entries())[0];
+		assert.ok(entry, 'active topology must schedule rAF');
+		rafMap.delete(entry[0]);
+		entry[1](ts);
+	}
+	stepOneRaf(100);
+	stepOneRaf(130);
+	assert.ok(box.canvasDrawCalls > 0, 'Canvas must draw particles when active');
+
+	// Second render with identical structure + malicious SSID must NOT rebuild stage/nodes
+	const s2 = makeSampleData('<img src=x onerror=1>', 8 * 1048576);
+	ztopo.renderTopology(box, s2.data, s2.derived, { unit: 'bits', compact: false, lowPower: false });
+	assert.strictEqual(box.rebuildCount, 1, 'same topoSig must NOT rewrite container.innerHTML');
+	assert.strictEqual(box.stage, stage1);
+	assert.strictEqual(box.nodeMap['ssid-radio0-0'], ssidNode1);
+	assert.strictEqual(ssidNode1._fields['title'].textContent, '<img src=x onerror=1>', 'malicious SSID updated via textContent, never raw HTML');
+
+	// Pause/Play button toggles localStorage & lowPower disables button
+	box.motionBtn._fire('click', {});
+	assert.strictEqual(storage['zw-dash-topo-paused'], '1');
+	box.motionBtn._fire('click', {});
+	assert.strictEqual(storage['zw-dash-topo-paused'], '0');
+
+	ztopo.renderTopology(box, s2.data, s2.derived, { unit: 'bits', compact: false, lowPower: true });
+	assert.strictEqual(box.motionBtn.disabled, true, 'lowPower must disable motion toggle');
+	assert.strictEqual(box.motionBtn.getAttribute('aria-pressed'), 'true');
+
+	// Changing compact flag changes topoSig, rebuilds cleanly, and migrates smoothRates
+	ztopo.renderTopology(box, s2.data, s2.derived, { unit: 'bits', compact: true, lowPower: false });
+	assert.strictEqual(box.rebuildCount, 2);
+	assert.ok(box._zdTopoState && box._zdTopoState.smoothRates['up-5g->center-twin'] > 0, 'smoothRates must migrate across topoSig rebuild');
+
+	// destroyTopology cleans up rAF, RO, motion handle, tilt
+	const roBefore = roDisconnects;
+	ztopo.destroyTopology(box);
+	assert.strictEqual(rafMap.size, 0, 'destroyTopology must cancel active rAF');
+	assert.ok(roDisconnects > roBefore, 'destroyTopology must disconnect ResizeObserver');
+	assert.strictEqual(box._zdTopoState, null);
+}
+
+// 3. RF-1: null 2D Canvas context must NOT throw
+{
+	const boxNo2d = makeTopoContainer(true);
+	const s1 = makeSampleData('Home5G', 4 * 1048576);
+	assert.doesNotThrow(() => ztopo.renderTopology(boxNo2d, s1.data, s1.derived, { unit: 'bits', compact: false, lowPower: false }));
+	assert.doesNotThrow(() => ztopo.destroyTopology(boxNo2d));
+}
+
+console.log('TOPO_CANVAS_OK');
+"""
+        script = (
+            script.replace("__FMT_JS__", json.dumps(str(ROOT / "htdocs/luci-static/resources/zwrt_dash/fmt.js")))
+            .replace("__MOTION_JS__", json.dumps(str(ROOT / "htdocs/luci-static/resources/zwrt_dash/motion.js")))
+            .replace("__TOPO_JS__", json.dumps(str(ROOT / "htdocs/luci-static/resources/zwrt_dash/topology.js")))
+        )
+        res = subprocess.run([NODE, "-e", script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("TOPO_CANVAS_OK", res.stdout)
+
     def test_ledsched_cross_midnight_and_manual_override(self):
         with tempfile.TemporaryDirectory() as tmp:
             sr = Path(tmp)

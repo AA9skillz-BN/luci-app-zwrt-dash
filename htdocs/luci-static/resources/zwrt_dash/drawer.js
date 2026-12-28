@@ -3,6 +3,7 @@
 'require zwrt_dash.fmt as zfmt';
 'require zwrt_dash.charts as zcharts';
 'require zwrt_dash.topology as ztopo';
+'require zwrt_dash.motion as zmotion';
 
 /*
  * ZWRT Dashboard v2.0 — Slide-Over Contextual Inspector Drawer
@@ -62,9 +63,18 @@ function createDrawer(hostEl, callbacks) {
 	}
 	document.addEventListener('keydown', onKeyDown);
 
+	var twinTilt = null;
+
+	function destroyTwinTilt() {
+		if (twinTilt && typeof twinTilt.destroy === 'function')
+			twinTilt.destroy();
+		twinTilt = null;
+	}
+
 	function close() {
 		state.open = false;
 		state.editingAlias = false;
+		destroyTwinTilt();
 		backdrop.classList.remove('is-open');
 		panel.classList.remove('is-open');
 	}
@@ -474,12 +484,20 @@ function createDrawer(hostEl, callbacks) {
 		var derived = state.lastDerived;
 		if (!data || !derived) return;
 
+		destroyTwinTilt();
+
 		if (state.kind === 'client') panel.innerHTML = renderClient(data, derived);
 		else if (state.kind === 'device') panel.innerHTML = renderDevice(data, derived);
 		else if (state.kind === 'uplink_5g') panel.innerHTML = renderUplink5g(data, derived);
 		else if (state.kind === 'uplink_wan') panel.innerHTML = renderUplinkWan(data, derived);
 		else if (state.kind === 'radio') panel.innerHTML = renderRadio(data, derived);
 		else if (state.kind === 'port') panel.innerHTML = renderPort(data, derived);
+
+		if (state.kind === 'device') {
+			var lgFrame = panel.querySelector('.zd-cnc-frame-lg');
+			if (lgFrame)
+				twinTilt = zmotion.bindTilt(lgFrame, { maxDeg: 3, disabled: !!(state.opts && state.opts.lowPower) });
+		}
 
 		var closeBtn = panel.querySelector('[data-dact="close"]');
 		if (closeBtn) closeBtn.addEventListener('click', close);
@@ -661,6 +679,7 @@ function createDrawer(hostEl, callbacks) {
 		update: update,
 		close: close,
 		destroy: function() {
+			destroyTwinTilt();
 			document.removeEventListener('keydown', onKeyDown);
 		}
 	};
