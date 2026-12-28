@@ -30,7 +30,7 @@ class ZwrtDashTests(unittest.TestCase):
     def test_package_layout_makefile_menu_acl_and_assets(self):
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         self.assertIn("PKG_NAME:=luci-app-zwrt-dash", makefile)
-        self.assertIn("PKG_VERSION:=2.8.0", makefile)
+        self.assertIn("PKG_VERSION:=2.9.0", makefile)
         self.assertIn("+ucode-mod-fs", makefile)
         self.assertIn("+ucode-mod-uci", makefile)
         self.assertIn("+ucode-mod-ubus", makefile)
@@ -101,7 +101,7 @@ class ZwrtDashTests(unittest.TestCase):
 
         ov_js = (ROOT / "htdocs/luci-static/resources/view/zwrt-dash/overview.js").read_text(encoding="utf-8")
         for tok in (
-            "?v=2.8.0",
+            "?v=2.9.0",
             "admin/zwrt-store",
             "admin/system/zwrt-fix",
             "admin/system/zwrt-wizard",
@@ -111,7 +111,9 @@ class ZwrtDashTests(unittest.TestCase):
             "fm.available",
             "fm.active",
             "ota.latest",
-            "lanesBusy",
+            "_zdClickBound",
+            "destroyTopology",
+            "destroyCharts",
             "pollInFlight",
             "utf8ByteLength",
             'data-zd="quality-host"',
@@ -124,6 +126,8 @@ class ZwrtDashTests(unittest.TestCase):
             "is-single",
         ):
             self.assertIn(tok, ov_js)
+        self.assertNotIn("lanesBusy", ov_js, "lanes update imperatively; hover-freeze guard must be removed")
+        self.assertNotIn("radarBusy", ov_js, "radar preserves hover MAC; hover-freeze guard must be removed")
         self.assertNotIn("fm.present", ov_js)
         self.assertNotIn("fm.online", ov_js)
         self.assertNotIn("v2.6", ov_js)
