@@ -58,6 +58,8 @@ define Package/$(PKG_NAME)/install
 	$(INSTALL_DIR) $(1)/www/luci-static/resources/zwrt_dash
 	$(INSTALL_DATA) ./htdocs/luci-static/resources/zwrt_dash/fmt.js \
 		$(1)/www/luci-static/resources/zwrt_dash/fmt.js
+	$(INSTALL_DATA) ./htdocs/luci-static/resources/zwrt_dash/motion.js \
+		$(1)/www/luci-static/resources/zwrt_dash/motion.js
 	$(INSTALL_DATA) ./htdocs/luci-static/resources/zwrt_dash/model.js \
 		$(1)/www/luci-static/resources/zwrt_dash/model.js
 	$(INSTALL_DATA) ./htdocs/luci-static/resources/zwrt_dash/charts.js \

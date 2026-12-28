@@ -16,6 +16,7 @@ UCODE_LIB = os.environ.get("UCODE_LIB_DIR")
 
 MODULE_FILES = (
     "htdocs/luci-static/resources/zwrt_dash/fmt.js",
+    "htdocs/luci-static/resources/zwrt_dash/motion.js",
     "htdocs/luci-static/resources/zwrt_dash/model.js",
     "htdocs/luci-static/resources/zwrt_dash/charts.js",
     "htdocs/luci-static/resources/zwrt_dash/topology.js",
@@ -55,6 +56,7 @@ class ZwrtDashTests(unittest.TestCase):
             "overview.css",
             "ap3000m-model.png",
             "fmt.js",
+            "motion.js",
             "model.js",
             "charts.js",
             "topology.js",
@@ -203,6 +205,7 @@ class ZwrtDashTests(unittest.TestCase):
                 "www/luci-static/resources/view/zwrt-dash/overview.css",
                 "www/luci-static/resources/view/zwrt-dash/ap3000m-model.png",
                 "www/luci-static/resources/zwrt_dash/fmt.js",
+                "www/luci-static/resources/zwrt_dash/motion.js",
                 "www/luci-static/resources/zwrt_dash/model.js",
                 "www/luci-static/resources/zwrt_dash/charts.js",
                 "www/luci-static/resources/zwrt_dash/topology.js",
@@ -585,6 +588,157 @@ console.log('BATCH1_CHARTS_OK');
         res = subprocess.run([NODE, "-e", script], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         self.assertIn("BATCH1_CHARTS_OK", res.stdout)
+
+    @unittest.skipUnless(NODE, "node runtime required")
+    def test_motion_adapter_and_beam_math_in_node(self):
+        script = r"""
+const fs = require('fs');
+const assert = require('assert');
+const motionSrc = fs.readFileSync(__MOTION_JS__, 'utf8').replace(/^'require .*';$/gm, '');
+
+function loadMotion(env) {
+	env = env || {};
+	const baseclass = { extend: (o) => o };
+	const fn = new Function(
+		'baseclass', 'window', 'document', 'IntersectionObserver', 'MutationObserver', 'requestAnimationFrame', 'cancelAnimationFrame',
+		motionSrc
+	);
+	return fn(
+		baseclass,
+		env.window,
+		env.document,
+		env.IntersectionObserver,
+		env.MutationObserver,
+		env.requestAnimationFrame,
+		env.cancelAnimationFrame
+	);
+}
+
+// 1. Proxy mode delegates directly to window.zwrtMotion when present
+{
+	let delegated = { profile: 0, observe: 0, tilt: 0 };
+	const fakeDoc = { documentElement: { getAttribute: () => null }, visibilityState: 'visible', addEventListener() {}, removeEventListener() {} };
+	const fakeWin = {
+		zwrtMotion: {
+			getProfile() { delegated.profile++; return { reduced: false, auroraOff: false, ambientOff: false, coarse: false, hidden: false, fps: 60, maxDpr: 2, densityScale: 1, allowTilt: true }; },
+			observe(el, cb, opts) { delegated.observe++; return { setPaused() {}, setLowPower() {}, getState() { return { active: true }; }, destroy() {} }; },
+			bindTilt(el, opts) { delegated.tilt++; return { setDisabled() {}, reset() {}, destroy() {} }; }
+		}
+	};
+	const m = loadMotion({ window: fakeWin, document: fakeDoc });
+	assert.strictEqual(m.getProfile().fps, 60);
+	m.observe({}, () => {}, {});
+	m.bindTilt({}, {});
+	assert.deepStrictEqual(delegated, { profile: 1, observe: 1, tilt: 1 });
+}
+
+// 2. Standalone fallback + RF-1 missing IntersectionObserver/MutationObserver/matchMedia
+{
+	const docListeners = {};
+	const rootAttrs = {};
+	const fakeDoc = {
+		visibilityState: 'visible',
+		documentElement: {
+			getAttribute(k) { return Object.prototype.hasOwnProperty.call(rootAttrs, k) ? rootAttrs[k] : null; }
+		},
+		addEventListener(ev, fn) { (docListeners[ev] = docListeners[ev] || []).push(fn); },
+		removeEventListener(ev, fn) { docListeners[ev] = (docListeners[ev] || []).filter((f) => f !== fn); }
+	};
+	const fakeWin = { devicePixelRatio: 2 };
+	const m = loadMotion({ window: fakeWin, document: fakeDoc });
+	const p = m.getProfile();
+	assert.strictEqual(p.fps, 60);
+	assert.strictEqual(p.densityScale, 1);
+	assert.strictEqual(p.allowTilt, true);
+
+	const states = [];
+	const h = m.observe({}, (st) => states.push(st), { lowPower: false });
+	assert.strictEqual(h.getState().inView, true);
+	assert.strictEqual(h.getState().active, true);
+	h.setPaused(true);
+	assert.strictEqual(h.getState().active, false);
+	h.setPaused(false);
+	h.setLowPower(true);
+	assert.strictEqual(h.getState().active, false);
+	h.setLowPower(false);
+	fakeDoc.visibilityState = 'hidden';
+	(docListeners.visibilitychange || []).forEach((fn) => fn());
+	assert.strictEqual(h.getState().active, false);
+	const beforeDestroy = states.length;
+	h.destroy();
+	fakeDoc.visibilityState = 'visible';
+	(docListeners.visibilitychange || []).forEach((fn) => fn());
+	assert.strictEqual(states.length, beforeDestroy);
+
+	// Touch + auroraOff fallback
+	rootAttrs['data-aurora-motion'] = 'off';
+	const pOff = m.getProfile();
+	assert.strictEqual(pOff.auroraOff, true);
+	assert.strictEqual(pOff.ambientOff, true);
+	assert.strictEqual(pOff.reduced, false);
+	assert.strictEqual(pOff.fps, 0);
+	assert.strictEqual(pOff.allowTilt, false);
+}
+
+// 3. Pure fiber-optic curve math + RF-4 degenerate coincident endpoints
+{
+	const fakeDoc = { documentElement: { getAttribute: () => null }, visibilityState: 'visible', addEventListener() {}, removeEventListener() {} };
+	const m = loadMotion({ window: {}, document: fakeDoc });
+
+	const hMid = m.smoothCubicPoint(0, 20, 200, 120, 0.5, false);
+	assert.ok(Math.abs(hMid.x - 100) < 0.01);
+	assert.ok(Math.abs(hMid.y - 70) < 0.01);
+	assert.ok(Math.abs(Math.hypot(hMid.nx, hMid.ny) - 1) < 1e-4, 'horizontal normal must be unit length');
+
+	const vMid = m.smoothCubicPoint(40, 0, 140, 200, 0.5, true);
+	assert.ok(Math.abs(vMid.x - 90) < 0.01);
+	assert.ok(Math.abs(vMid.y - 100) < 0.01);
+	assert.ok(Math.abs(Math.hypot(vMid.nx, vMid.ny) - 1) < 1e-4, 'vertical normal must be unit length');
+
+	// Degenerate coincident endpoints must never yield NaN
+	const deg = m.smoothCubicPoint(100, 50, 100, 50, 0.5, false);
+	assert.strictEqual(deg.x, 100);
+	assert.strictEqual(deg.y, 50);
+	assert.ok(Number.isFinite(deg.nx) && Number.isFinite(deg.ny));
+	assert.ok(Math.abs(Math.hypot(deg.nx, deg.ny) - 1) < 1e-4);
+
+	// beamMetrics in bytes/sec
+	const idle = m.beamMetrics(1024, { coarse: false, densityScale: 1 });
+	assert.strictEqual(idle.idle, true);
+	assert.strictEqual(idle.width, 0);
+	assert.strictEqual(idle.count, 0);
+
+	const desk = m.beamMetrics(10 * 1048576, { coarse: false, densityScale: 1 });
+	assert.strictEqual(desk.idle, false);
+	assert.ok(desk.width >= 8 && desk.width <= 20, 'desktop width in [8, 20]: ' + desk.width);
+	assert.ok(desk.count >= 14 && desk.count <= 64, 'desktop count in [14, 64]: ' + desk.count);
+	assert.ok(desk.speed >= 48 && desk.speed <= 190, 'speed in [48, 190]: ' + desk.speed);
+
+	const touch = m.beamMetrics(10 * 1048576, { coarse: true, densityScale: 0.4 });
+	assert.ok(touch.width >= 6 && touch.width <= 14, 'touch width in [6, 14]: ' + touch.width);
+	assert.ok(touch.count < desk.count && touch.count >= 4, 'touch count scaled ~40%');
+
+	const off = m.beamMetrics(10 * 1048576, { coarse: false, densityScale: 0 });
+	assert.strictEqual(off.count, 0);
+
+	// stepSmoothRate monotonic & clamped dt <= 0.05
+	const s1 = m.stepSmoothRate(0, 1000, 0.016);
+	const sBigDt = m.stepSmoothRate(0, 1000, 10.0);
+	const sClamped = m.stepSmoothRate(0, 1000, 0.05);
+	assert.ok(s1 > 0 && s1 < 1000);
+	assert.ok(Math.abs(sBigDt - sClamped) < 1e-6, 'dt must clamp at 0.05s');
+
+	// sineEnvelopeAlpha
+	assert.ok(Math.abs(m.sineEnvelopeAlpha(0) - 0.25) < 1e-6);
+	assert.ok(Math.abs(m.sineEnvelopeAlpha(0.5) - 1.0) < 1e-6);
+	assert.ok(Math.abs(m.sineEnvelopeAlpha(1) - 0.25) < 1e-6);
+}
+
+console.log('MOTION_MATH_OK');
+""".replace("__MOTION_JS__", json.dumps(str(ROOT / "htdocs/luci-static/resources/zwrt_dash/motion.js")))
+        res = subprocess.run([NODE, "-e", script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("MOTION_MATH_OK", res.stdout)
 
     def test_ledsched_cross_midnight_and_manual_override(self):
         with tempfile.TemporaryDirectory() as tmp:
